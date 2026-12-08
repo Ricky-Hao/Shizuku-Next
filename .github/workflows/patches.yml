@@ -1,0 +1,70 @@
+name: Shizuku-Next patches
+
+on:
+  push:
+    branches: [patches]
+  pull_request:
+    branches: [patches]
+  workflow_dispatch:
+    inputs:
+      sign_release:
+        description: Build the APK with the maintenance signing key
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Prepare Android SDK
+        run: bash tools/install-sdk.sh
+      - name: Replay the patchset
+        run: python3 tools/replay.py "$RUNNER_TEMP/shizuku-app"
+      - name: Test, lint and build arm64 debug APK
+        run: |
+          cd "$RUNNER_TEMP/shizuku-app"
+          ./gradlew --no-daemon --console=plain :manager:testDebugUnitTest :manager:lintDebug :manager:assembleDebug
+          python3 "$GITHUB_WORKSPACE/tools/verify-abi.py" manager/build/outputs/apk/debug/*.apk
+
+  sign:
+    needs: validate
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.sign_release &&
+      github.repository == 'Ricky-Hao/Shizuku-Next' && github.ref == 'refs/heads/patches'
+    environment: patches-signing
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Prepare Android SDK
+        run: bash tools/install-sdk.sh
+      - name: Replay the patchset
+        run: python3 tools/replay.py "$RUNNER_TEMP/shizuku-app"
+      - name: Build and verify the signed arm64 release APK
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEYSTORE_ALIAS: ${{ secrets.KEYSTORE_ALIAS }}
+          KEYSTORE_ALIAS_PASSWORD: ${{ secrets.KEYSTORE_ALIAS_PASSWORD }}
+        run: bash tools/sign-release.sh "$RUNNER_TEMP/shizuku-app"
+      - name: Upload the verified APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shizuku-next-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/shizuku-app/manager/build/outputs/apk/release/*.apk
+          if-no-files-found: error

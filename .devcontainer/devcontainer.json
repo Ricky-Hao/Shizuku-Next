@@ -1,0 +1,12 @@
+{
+  "name": "Shizuku-Next",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "."
+  },
+  "workspaceFolder": "/workspaces/Shizuku-Next",
+  "remoteUser": "vscode",
+  "containerUser": "vscode",
+  "updateRemoteUserUID": false,
+  "postCreateCommand": "git submodule update --init --recursive"
+}

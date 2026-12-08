@@ -1,0 +1,557 @@
+diff --git a/manager/src/main/java/moe/shizuku/manager/manage/Hiding.kt b/manager/src/main/java/moe/shizuku/manager/manage/Hiding.kt
+index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..ed6c16dfba98f9e04e64fff46dcfb64a9f3feaef 100644
+--- a/manager/src/main/java/moe/shizuku/manager/manage/Hiding.kt
++++ b/manager/src/main/java/moe/shizuku/manager/manage/Hiding.kt
+@@ -12,6 +12,7 @@ import android.net.NetworkCapabilities
+ import android.app.usage.UsageStatsManager
+ import android.content.ContentResolver
+ import android.os.Process
++import android.os.SystemClock
+ import android.provider.Settings
+ import android.util.Log
+ import androidx.annotation.StringRes
+@@ -60,8 +61,7 @@ data class SettingKey(
+  * through the settings provider is answered for whoever asks, and there is no way from outside
+  * the system to answer one caller differently from the next.
+  *
+- * So a signal is hidden for the device while it is hidden, which is why the lists matter and why
+- * the watch exists: hiding is for the length of the app that objects, and no longer.
++ * Hiding applies device-wide while a rule matches and through the delay before restoration.
+  */
+ enum class Signal(
+     @StringRes val labelRes: Int,
+@@ -130,9 +130,8 @@ enum class Signal(
+  * The settings, what they were before, and the apps that say when to lie.
+  *
+  * Each signal keeps two things: what its keys said before this app touched them, and the apps it
+- * is hidden for. The apps are a rule and not a state - a listed app means "hide this while that
+- * app is in front" - and [reconcile] is the whole of the rule: read the app in the foreground,
+- * hide the signals that name it, put back the rest.
++ * is hidden for. [reconcile] hides the signals requested by the foreground app and restores
++ * each recorded signal after 60 seconds without a matching rule.
+  *
+  * Nothing here trusts a write. Every change is read back and a signal counts as hidden only when
+  * the device says it is, which is what lets a list say it did not take instead of showing a state
+@@ -259,16 +258,12 @@ object Hiding {
+     }
+ 
+     /**
+-     * Whether the user closed [packageName] since [sinceMillis].
++     * When the user last closed [packageName] since [sinceMillis], or null.
+      *
+      * Needs DUMP, which is one of the two grants the hiding screens set up: without it the
+      * platform answers only about this app, and the answer here is quietly empty rather than
+      * wrong.
+      */
+-    private fun closedByUserSince(packageName: String, sinceMillis: Long): Boolean =
+-        userCloseSince(packageName, sinceMillis) != null
+-
+-    /** When the user last closed [packageName] since [sinceMillis], or null. */
+     private fun userCloseSince(packageName: String, sinceMillis: Long): Long? {
+         if (sinceMillis == 0L) return null
+         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+@@ -416,6 +411,7 @@ object Hiding {
+      * where a watch that cannot see is still better than no watch - and where the transport
+      * lists are refused for exactly this reason.
+      */
++    @Synchronized
+     fun foregroundPackage(): String? =
+         if (hasUsageAccess()) foregroundFromUsage() else foregroundFromShell()
+ 
+@@ -549,15 +545,12 @@ object Hiding {
+ 
+     private val FOREGROUND = Regex("""\bu\d+\s+([A-Za-z0-9_.]+)/""")
+ 
+-    /**
+-     * One pass of the rule: the app in front decides.
+-     *
+-     * Everything is derived from the foreground each time rather than tracked as state, which is
+-     * what makes this recoverable: whatever is hidden and should not be is put back on the next
+-     * pass, including after the process was killed in the middle of a hide.
+-     */
++    /** One pass of the foreground rules and per-signal restoration deadlines. */
++    @Synchronized
+     fun reconcile(): String? {
++        if (isPaused()) return null
+         val foreground = foregroundPackage()
++        val now = SystemClock.elapsedRealtime()
+ 
+         // An app this app just launched counts as in front until it really is: the hiding has to be
+         // in place before the app reads the settings, and the app being in front is already too late
+@@ -581,59 +574,41 @@ object Hiding {
+         // it, and the watch would go on hiding for an app that is not there. That is what DUMP
+         // is for, and it is the only reason it is asked for.
+         //
+-        // And it stays gone after this hide ends. The pass that put the settings back also reset
+-        // the time the exit records are compared against, so on the next pass they no longer say
+-        // the app was closed - and the same stale report hid everything again for an app that was
+-        // not there. The close is kept until the app is opened again; see [openedAgainSinceClose].
++        // Keep the close after restoration clears the interval used to read exit records.
++        // A resume newer than the close can match again even during the restore delay.
+         val closed = closedApp
+         if (closed != null && foreground == closed.first &&
+             openedAgainSinceClose(closed.first, closed, foregroundResumedAt)
+         ) {
+             closedApp = null
+         }
+-        val inFront = opening ?: foreground?.takeIf {
+-            !closedByUserSince(it, hiddenSince()) && mayActFor(it)
+-        }
++        val inFront = opening ?: foreground?.takeIf(::mayActFor)
+ 
+         Signal.entries.forEach { signal ->
+             // A mode somebody switched off is put back and left alone, list and all: turning it
+             // off is a statement about now, not about the apps named on it.
+-            if (!isSignalEnabled(signal)) {
+-                putBack(signal)
+-                return@forEach
+-            }
+-
+-            val apps = appsFor(signal)
+-            if (apps.isEmpty()) return@forEach
+-
+             // The one thing the watch will not do, whatever a list says: cut the connection it
+             // is watching through. A list that names it stays named and is simply not applied.
+-            if (carriesSession(signal)) {
++            if (!isSignalEnabled(signal) || carriesSession(signal)) {
++                restoreDelay.clear(signal)
+                 putBack(signal)
+                 return@forEach
+             }
+ 
+-            val wanted = inFront != null && inFront in apps
+-            when {
+-                wanted -> {
+-                    if (!isHidden(signal)) hide(signal)
+-                    // Only a signal that is really hidden names the app, so the notification says
+-                    // what is true rather than what was asked for.
+-                    if (isHidden(signal)) hidingFor = inFront
+-                }
+-
+-                // Only signals this app hid are put back; a setting that is already off with no
+-                // record belongs to the user or to another setting such as "Disable Developer
+-                // options" and must be left alone.
+-                else -> putBack(signal)
++            val wanted = inFront != null && inFront in appsFor(signal)
++            val restoreDue = restoreDelay.isDue(signal, wanted, hasRecord(signal), now)
++            if (wanted) {
++                if (signal == Signal.VPN) restoringVpn = false
++                if (!isHidden(signal)) hide(signal)
++                if (isHidden(signal)) hidingFor = inFront
++            } else if (restoreDue) {
++                putBack(signal)
+             }
+         }
+ 
+-        // Why a hide ended, said once. The hidden window is the one stretch nobody can watch over
+-        // adb, so when an app complains that the settings came back while it was open, this line
+-        // is the only account of what the watch saw at that moment.
++        // Record why the rule stopped matching while the previous settings can still be held.
+         val wasHidingFor = lastHidingFor
+-        if (wasHidingFor != null && hidingFor == null) {
++        if (wasHidingFor != null && wasHidingFor != hidingFor) {
+             val closedAt = userCloseSince(wasHidingFor, hiddenSince())
+             if (closedAt != null) {
+                 val close = wasHidingFor to closedAt
+@@ -644,20 +619,38 @@ object Hiding {
+             }
+             Diag.info(
+                 TAG,
+-                "stopped hiding for $wasHidingFor: foreground=${foreground ?: "nothing"}, " +
++                "ended hiding match for $wasHidingFor: foreground=${foreground ?: "nothing"}, " +
+                     "opening=${opening ?: "none"}, " +
+                     "closedByUser=${closedAt != null}"
+             )
+         }
+         lastHidingFor = hidingFor
+ 
+-        if (hidingFor == null) {
++        if (hidingFor == null && Signal.entries.none(::hasRecord)) {
+             forgetHiddenSince()
+             managerStops.clear()
+         }
+         return hidingFor
+     }
+ 
++    internal class RestoreDelay {
++        private val deadlines = mutableMapOf<Signal, Long>()
++
++        fun isDue(signal: Signal, wanted: Boolean, recorded: Boolean, now: Long): Boolean {
++            if (wanted || !recorded) {
++                clear(signal)
++                return false
++            }
++            return now >= deadlines.getOrPut(signal) { now + 60_000L }
++        }
++
++        fun clear(signal: Signal) {
++            deadlines.remove(signal)
++        }
++    }
++
++    private val restoreDelay = RestoreDelay()
++
+     /** The app the last pass hid for, so the pass that lets go can say why. */
+     private var lastHidingFor: String? = null
+ 
+@@ -679,8 +672,12 @@ object Hiding {
+      * Whether [packageName], named in front by the last foreground read, may be hidden for or
+      * restarted: not while it is the app the user closed and has not opened since.
+      */
+-    fun mayActFor(packageName: String): Boolean =
+-        openedAgainSinceClose(packageName, closedApp, foregroundResumedAt)
++    fun mayActFor(packageName: String): Boolean {
++        val resumedAt = foregroundResumedAt ?: return true
++        if (!openedAgainSinceClose(packageName, closedApp, resumedAt)) return false
++        val closedAt = userCloseSince(packageName, hiddenSince()) ?: return true
++        return openedAgainSinceClose(packageName, packageName to closedAt, resumedAt)
++    }
+ 
+     /**
+      * Whether [packageName] in front is not the app the user [closed], or has been opened again.
+@@ -1032,17 +1029,12 @@ object Hiding {
+         openingRef.set(null)
+     }
+ 
++    @Synchronized
+     fun hide(signal: Signal): Boolean {
+         if (signal == Signal.VPN) return takeVpnDown()
+         if (isHidden(signal)) return true
+ 
+-        // When the hiding started, which is what the exit records are compared against: an app
+-        // closed before this was hidden is not news.
+-        if (hiddenSince() == 0L) {
+-            ShizukuSettings.getPreferences().edit()
+-                .putLong(PREF_HIDDEN_SINCE, System.currentTimeMillis())
+-                .apply()
+-        }
++        noteHideStarted()
+ 
+         val saved = originals(signal)
+         signal.keys.forEach { key ->
+@@ -1076,8 +1068,11 @@ object Hiding {
+      * A key that will not go back keeps its recorded value, so that a restore that did not take
+      * is offered again rather than forgotten along with the value that would have put it back.
+      */
+-    fun restore(signal: Signal): Boolean {
+-        if (signal == Signal.VPN) return bringVpnBack()
++    private fun restore(signal: Signal): Boolean {
++        if (signal == Signal.VPN) {
++            restoringVpn = true
++            return bringVpnBack()
++        }
+ 
+         val saved = originals(signal)
+         var applied = true
+@@ -1136,7 +1131,11 @@ object Hiding {
+     }
+ 
+     /** Puts everything back, which is what anything that stops hiding does. */
+-    fun restoreAll(): Boolean = Signal.entries.fold(true) { all, signal -> restore(signal) && all }
++    @Synchronized
++    fun restoreAll(): Boolean = Signal.entries.fold(true) { all, signal ->
++        restoreDelay.clear(signal)
++        restore(signal) && all
++    }
+ 
+     /**
+      * Puts a signal back only when this app recorded hiding it.
+@@ -1145,7 +1144,7 @@ object Hiding {
+      * "Disable Developer options" and any debugging switch the user turned off themselves.
+      */
+     private fun putBack(signal: Signal) {
+-        if (hasRecord(signal)) restore(signal)
++        if (hasRecord(signal) && restore(signal)) restoreDelay.clear(signal)
+     }
+ 
+     /**
+@@ -1172,6 +1171,21 @@ object Hiding {
+     /** Whether a signal is hidden, or a record says it is being hidden right now. */
+     fun isHeld(signal: Signal): Boolean = hasRecord(signal) || isHidden(signal)
+ 
++    /** A VPN whose restore has started may need the watchdog to bring the shell back first. */
++    @Volatile
++    private var restoringVpn = false
++
++    internal fun holdsSettings(): Boolean = Signal.entries.any { signal ->
++        (signal != Signal.VPN || !restoringVpn) && hasRecord(signal)
++    }
++
++    private fun noteHideStarted() {
++        if (hiddenSince() != 0L) return
++        ShizukuSettings.getPreferences().edit()
++            .putLong(PREF_HIDDEN_SINCE, System.currentTimeMillis())
++            .apply()
++    }
++
+     // ---- the tunnel --------------------------------------------------------------
+ 
+     private const val PREF_VPN_CLIENT = "hiding_vpn_client"
+@@ -1259,7 +1273,7 @@ object Hiding {
+      * Nothing to do when no VPN is up: the device is not on a tunnel and this app did not take
+      * one away, so there is nothing to remember and nothing to put back later.
+      */
+-    fun takeVpnDown(): Boolean {
++    private fun takeVpnDown(): Boolean {
+         if (!vpnUp()) {
+             forgetVpnClient()
+             return true
+@@ -1271,6 +1285,8 @@ object Hiding {
+             return false
+         }
+ 
++        noteHideStarted()
++        restoringVpn = false
+         rememberVpnClient(client)
+         runShellCommand("am force-stop $client")
+         // Asked, not assumed: the tunnel is gone when the platform says there is no VPN network.
+diff --git a/manager/src/main/java/moe/shizuku/manager/service/HidingWatchService.kt b/manager/src/main/java/moe/shizuku/manager/service/HidingWatchService.kt
+index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..fdb78bc8b5766a88f913f5e6ce205fd5a5388b6f 100644
+--- a/manager/src/main/java/moe/shizuku/manager/service/HidingWatchService.kt
++++ b/manager/src/main/java/moe/shizuku/manager/service/HidingWatchService.kt
+@@ -22,7 +22,6 @@ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.isActive
+ import kotlinx.coroutines.launch
+ import java.util.concurrent.atomic.AtomicBoolean
+-import java.util.concurrent.atomic.AtomicReference
+ import kotlin.concurrent.thread
+ import moe.shizuku.manager.AppConstants
+ import moe.shizuku.manager.MainActivity
+@@ -40,17 +39,12 @@ import moe.shizuku.manager.utils.Diag
+ import moe.shizuku.manager.utils.createChannelCompat
+ 
+ /**
+- * The watch: while an app on one of the hiding lists is in front, the settings it objects to are
+- * hidden, and they go back the moment it leaves.
++ * The watch hides settings for matching apps and keeps polling until their restore deadlines.
+  *
+  * It carries force dark as well, because the question underneath is the same one. An app that
+  * cannot see in the dark is an app whose switches have to be held while it is in front, and one
+  * watch that asks what is in front beats two watches asking twice.
+  *
+- * This is the part that makes the lists worth having. A setting is the device's, so hiding one is
+- * hiding it from everybody; what makes that liveable is doing it for exactly as long as the app
+- * that cares is on screen, and that is a question only the foreground can answer.
+- *
+  * It runs in the foreground itself, which is not decoration: a process the platform is free to
+  * kill between two polls would leave the device in its hidden state with nothing left to notice
+  * that nobody is using the app any more. The ongoing notification is how the user can always see
+@@ -146,30 +140,12 @@ class HidingWatchService : Service() {
+         fun isRunning(): Boolean = running.get()
+ 
+         /**
+-         * The app a list is hiding for right now, or null.
+-         *
+-         * Read from outside this service because the rest of the app has to be told about it:
+-         * a start cannot work while the debugging toggle is being held off, and the attempt does
+-         * not merely fail - it writes the toggle back on, undoing the hide it could not use.
++         * The watchdog must wait while the watch has settings to put back or a hide-then-open
++         * is underway. A start during the hold could write a debugging toggle back on.
+          */
+         @JvmStatic
+-        fun holdingFor(): String? = holding.get() ?: Hiding.pendingOpening()
+-
+-        /**
+-         * Whether hiding is holding a toggle off, and a restart attempt would therefore fight it.
+-         *
+-         * The hold a hide-then-open takes counts too. A restart hides from the launch activity,
+-         * not from a pass of this watch, so between that hide and the next pass [holding] is
+-         * still empty - and the watchdog, seeing the server die with nothing held, started it
+-         * again, writing the debugging toggle back on under the app being hidden from.
+-         *
+-         * Not tied to the watch running: [holding] is emptied when the watch goes away, and the
+-         * opening hold is live only while a hide-then-open is under way, whoever took it.
+-         */
+-        @JvmStatic
+-        fun holding(): Boolean = holdingFor() != null
+-
+-        private val holding = AtomicReference<String?>(null)
++        fun holding(): Boolean =
++            Hiding.pendingOpening() != null || (running.get() && Hiding.holdsSettings())
+ 
+         private val running = AtomicBoolean(false)
+     }
+@@ -218,7 +194,7 @@ class HidingWatchService : Service() {
+         // Posted before the first pass, because a foreground service that has not posted its
+         // notification yet is one the platform will kill.
+         val notification = notification(
+-            hidingFor = null,
++            holdingSettings = holding(),
+             paused = Hiding.isPaused(),
+             forcingDark = ForceDark.isApplied()
+         )
+@@ -248,7 +224,6 @@ class HidingWatchService : Service() {
+ 
+     override fun onDestroy() {
+         running.set(false)
+-        holding.set(null)
+         // The display lock is device-wide, so a watch that goes away must put it back. If the
+         // shell is already gone, restore keeps its saved base and the next watch tries again.
+         runCatching { RotationOverride.restore() }
+@@ -258,14 +233,14 @@ class HidingWatchService : Service() {
+ 
+     private suspend fun watch() {
+         var paused = false
++        var lastHeldFor: String? = null
+ 
+         while (scope.isActive) {
+             if (!isArmed()) {
+-                holding.set(null)
+                 Hiding.restoreAll()
+                 ForceDark.restore()
+                 RotationOverride.restore()
+-                notify(notification(hidingFor = null, paused = false))
++                notify(notification(holdingSettings = false, paused = false))
+                 stopSelf()
+                 return
+             }
+@@ -280,7 +255,7 @@ class HidingWatchService : Service() {
+             if (!Hiding.canWatch()) {
+                 Hiding.restoreAll()
+                 RotationOverride.restore()
+-                notify(notification(hidingFor = null, paused = false, unavailable = true))
++                notify(notification(holdingSettings = false, paused = false, unavailable = true))
+                 stopSelf()
+                 return
+             }
+@@ -306,9 +281,9 @@ class HidingWatchService : Service() {
+                 // Restored once on the way in, not once a second: hiding is suspended, so there
+                 // is nothing to look at until somebody resumes it.
+                 if (!paused) {
+-                    holding.set(null)
++                    lastHeldFor = null
+                     Hiding.restoreAll()
+-                    notify(notification(hidingFor = null, paused = true))
++                    notify(notification(holdingSettings = false, paused = true))
+                     paused = true
+                 }
+                 delay(IDLE_MS)
+@@ -331,7 +306,7 @@ class HidingWatchService : Service() {
+             // with the settings hidden, or is being restarted now.
+             val restartTarget = foreground?.takeIf {
+                 it != restartedFor &&
+-                    it != holding.get() &&
++                    it != lastHeldFor &&
+                     Hiding.isRestartOnOpenEnabled() &&
+                     !Hiding.isOpening(it) &&
+                     Hiding.isListed(it) &&
+@@ -355,7 +330,8 @@ class HidingWatchService : Service() {
+             val hidingFor = runCatching { Hiding.reconcile() }
+                 .onFailure { Diag.warn(TAG, "the hiding pass failed", it) }
+                 .getOrNull()
+-            holding.set(hidingFor)
++            val holdingSettings = holding()
++            lastHeldFor = if (holdingSettings) hidingFor ?: lastHeldFor else null
+ 
+             restartedFor = Hiding.restartMarkerAfter(restartedFor, foreground, packageName)
+             // A close ends the app's session even while it is still named in front, so the
+@@ -365,9 +341,9 @@ class HidingWatchService : Service() {
+                 if (restartedFor == closed.first) restartedFor = null
+             }
+ 
+-            notify(notification(hidingFor, paused = false, forcingDark = ForceDark.isApplied()))
+-            logState(hidingFor)
+-            askForTheServerBack(hidingFor)
++            notify(notification(holdingSettings, paused = false, forcingDark = ForceDark.isApplied()))
++            logState(lastHeldFor)
++            askForTheServerBack()
+             delay(POLL_MS)
+         }
+     }
+@@ -403,11 +379,10 @@ class HidingWatchService : Service() {
+      * they are holding. Measured on the device: the server stayed down after the transport had
+      * been put back, and the only line about it was "leaving the retry armed".
+      *
+-     * This service is the one thing that knows the moment the target app is closed, which is the
+-     * moment the transport is back and a start can work. So it asks.
++     * After the restore delay, the watch can ask for a start once the transport is back.
+      */
+-    private fun askForTheServerBack(hidingFor: String?) {
+-        if (hidingFor != null) return
++    private fun askForTheServerBack() {
++        if (holding()) return
+         if (Hiding.shellAvailable()) return
+         // Never against a stop the user asked for: the starter clears that flag itself, so
+         // asking would quietly turn their stop into a start.
+@@ -442,7 +417,7 @@ class HidingWatchService : Service() {
+      * hidden right now, and the one action that changes that.
+      */
+     private fun notification(
+-        hidingFor: String?,
++        holdingSettings: Boolean,
+         paused: Boolean,
+         unavailable: Boolean = false,
+         forcingDark: Boolean = false
+@@ -489,7 +464,7 @@ class HidingWatchService : Service() {
+         // Two states and two sentences, because they are not the same news: a notification that
+         // says the settings are hidden while they are not would have the user looking for a
+         // problem that is not there.
+-        if (hidingFor == null) {
++        if (!holdingSettings) {
+             // Three features, one notification, because it is the same fact either way: something
+             // is being held for an app that is open, and this is how the user gets it back. Which
+             // of the three is being said, though, and not assumed: the service is up whenever any
+diff --git a/manager/src/test/java/moe/shizuku/manager/manage/HidingRestoreDelayTest.kt b/manager/src/test/java/moe/shizuku/manager/manage/HidingRestoreDelayTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..49b917780f29a53e02d185de88ba94d2acfb3af7
+--- /dev/null
++++ b/manager/src/test/java/moe/shizuku/manager/manage/HidingRestoreDelayTest.kt
+@@ -0,0 +1,58 @@
++package moe.shizuku.manager.manage
++
++import moe.shizuku.manager.manage.Signal.PRIVATE_DNS
++import moe.shizuku.manager.manage.Signal.VPN
++import moe.shizuku.manager.manage.Signal.WIRELESS_DEBUGGING
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class HidingRestoreDelayTest {
++    private val delay = Hiding.RestoreDelay()
++
++    @Test
++    fun `all recorded signals restore on the first unmatched poll at or after 60 seconds`() {
++        for (signal in Signal.entries) {
++            assertFalse(delay.isDue(signal, wanted = true, recorded = true, now = 1_000L))
++            assertFalse(delay.isDue(signal, wanted = false, recorded = true, now = 2_200L))
++            assertFalse(delay.isDue(signal, wanted = false, recorded = true, now = 62_199L))
++            assertTrue(delay.isDue(signal, wanted = false, recorded = true, now = 62_200L))
++        }
++    }
++
++    @Test
++    fun `returning after a popup cancels the deadline and the next departure starts a new one`() {
++        assertFalse(delay.isDue(PRIVATE_DNS, wanted = false, recorded = true, now = 2_200L))
++        assertFalse(delay.isDue(PRIVATE_DNS, wanted = true, recorded = true, now = 3_400L))
++        assertFalse(delay.isDue(PRIVATE_DNS, wanted = false, recorded = true, now = 61_000L))
++        assertFalse(delay.isDue(PRIVATE_DNS, wanted = false, recorded = true, now = 62_200L))
++        assertTrue(delay.isDue(PRIVATE_DNS, wanted = false, recorded = true, now = 121_000L))
++    }
++
++    @Test
++    fun `a different app matching a shared signal leaves the other signal's deadline intact`() {
++        // A used Wireless Debugging and VPN. It leaves, then B opens and asks for VPN only.
++        assertFalse(delay.isDue(WIRELESS_DEBUGGING, wanted = false, recorded = true, now = 1_000L))
++        assertFalse(delay.isDue(VPN, wanted = false, recorded = true, now = 1_000L))
++        assertFalse(delay.isDue(VPN, wanted = true, recorded = true, now = 2_200L))
++        assertFalse(delay.isDue(VPN, wanted = false, recorded = true, now = 59_000L))
++        assertTrue(delay.isDue(WIRELESS_DEBUGGING, wanted = false, recorded = true, now = 61_000L))
++        assertFalse(delay.isDue(VPN, wanted = false, recorded = true, now = 61_000L))
++        assertTrue(delay.isDue(VPN, wanted = false, recorded = true, now = 119_000L))
++    }
++
++    @Test
++    fun `an unrecorded signal cannot start an automatic restore`() {
++        assertFalse(delay.isDue(PRIVATE_DNS, wanted = false, recorded = false, now = 1_000L))
++        assertFalse(delay.isDue(PRIVATE_DNS, wanted = false, recorded = true, now = 62_000L))
++    }
++
++    @Test
++    fun `a failed restore remains due and a completed restore clears its deadline`() {
++        assertFalse(delay.isDue(VPN, wanted = false, recorded = true, now = 1_000L))
++        assertTrue(delay.isDue(VPN, wanted = false, recorded = true, now = 61_000L))
++        assertTrue(delay.isDue(VPN, wanted = false, recorded = true, now = 62_200L))
++        delay.clear(VPN)
++        assertFalse(delay.isDue(VPN, wanted = false, recorded = true, now = 63_400L))
++    }
++}

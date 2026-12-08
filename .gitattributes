@@ -1,0 +1,2 @@
+# The context prefix in unified diffs also appears on blank lines.
+*.patch text eol=lf -whitespace

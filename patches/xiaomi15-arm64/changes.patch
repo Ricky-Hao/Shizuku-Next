@@ -1,0 +1,14 @@
+diff --git a/build.gradle b/build.gradle
+index c2ac05055bcbd48bb77e82dfd49bb317bd01f926..1a7f6df5e2508c1e1cedeca1931be4c97b72b7bd 100644
+--- a/build.gradle
++++ b/build.gradle
+@@ -17,6 +17,9 @@ subprojects { subproject ->
+             defaultConfig {
+                 minSdk = 24
+                 targetSdk = 36
++                ndk {
++                    abiFilters "arm64-v8a"
++                }
+             }
+             compileOptions {
+                 sourceCompatibility = JavaVersion.VERSION_21

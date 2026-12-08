@@ -1,0 +1,9 @@
+{
+  "upstream": "https://github.com/rushiranpise/Shizuku-Next.git",
+  "base": "503e71f4c686b09243e68eb55ab0ed48f46951ad",
+  "api": "59be73fda4b173b36ba06ff58e0c74e98cd112fa",
+  "patches": [
+    "patches/hiding-restore-delay/changes.patch",
+    "patches/xiaomi15-arm64/changes.patch"
+  ]
+}

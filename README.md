@@ -1,0 +1,51 @@
+# Shizuku-Next 小米 15 补丁集
+
+`patches` 是 `Ricky-Hao/Shizuku-Next` 的补丁维护分支。应用源码由 [manifest.json](manifest.json) 指定的上游提交和有序标准 Git diff 生成。固定上游为 `rushiranpise/Shizuku-Next:master` 的 `503e71f4c686b09243e68eb55ab0ed48f46951ad`，其中 `api` 子模块固定为 `59be73fda4b173b36ba06ff58e0c74e98cd112fa`。
+
+1. [隐藏信号延迟恢复 60 秒](patches/hiding-restore-delay/README.md)
+2. [小米 15 arm64-v8a 构建](patches/xiaomi15-arm64/README.md)
+
+## 重放和验证
+
+使用 [Dev Container](.devcontainer/README.md)，或准备 Git、Python 3、JDK 21、Android SDK 36、Build Tools 37.0.0、NDK 29.0.14206865 和 CMake 3.31.6。已配置 `ANDROID_HOME` 和 Android 命令行工具的环境可运行 `bash tools/install-sdk.sh` 安装所需 SDK 组件。
+
+在维护分支根目录运行下列命令。`../shizuku-next-app` 必须是一个新目录。
+
+```sh
+python3 tools/replay.py ../shizuku-next-app
+(
+  cd ../shizuku-next-app
+  git diff --cached --check
+  ./gradlew --no-daemon --console=plain :manager:testDebugUnitTest :manager:lintDebug :manager:assembleDebug
+)
+python3 tools/verify-abi.py ../shizuku-next-app/manager/build/outputs/apk/debug/*.apk
+```
+
+重放拉取固定提交的完整祖先历史和递归子模块，按清单用 `git apply --index` 应用补丁。命令输出基线、子模块和生成树 SHA。应用 checkout 的 HEAD 保持在基线，补丁已暂存。若重放失败，原目录可留作检查，重试时选择新目录。
+
+[补丁验证工作流](.github/workflows/patches.yml) 在 `patches` 的 push 和以 `patches` 为目标的 PR 上执行上述单元测试、上游 `lintDebug`（`NewApi` 门禁）、debug 构建和 ABI 验证。设备验收见[延迟恢复补丁说明](patches/hiding-restore-delay/README.md)。
+
+## 维护补丁
+
+在独立生成的应用 checkout 中修改并暂存相关文件。当前每份补丁有独立的文件范围。按该范围对固定基线导出 `git diff --cached --binary --full-index -- <受影响路径>`，更新相应的 `changes.patch` 和说明。新增补丁时在 `patches/` 下放置 `changes.patch` 与 `README.md`，并按应用顺序更新清单。淘汰补丁时从清单移除条目，再从干净基线验证其余补丁。
+
+更新上游时，在清单里记录新基线的完整 SHA 和对应 `api` gitlink。处理冲突后重新导出受影响的补丁，并从另一个干净 checkout 重放、测试、lint 和构建。维护提交携带清单、补丁和相关文档。
+
+## 正式签名和安装
+
+在 `Ricky-Hao/Shizuku-Next` 上由负责人配置 `patches-signing` GitHub Actions 环境，使部署分支规则仅允许 `patches` 分支。将 Shizuku-Next 专用的长期 keystore 所需四项凭据放入该**环境**的 Actions Secrets，以便只有受信任分支的签名任务读到它们。
+
+| Secret | 值 |
+| --- | --- |
+| `KEYSTORE` | 专用 keystore 文件内容的 Base64 |
+| `KEYSTORE_PASSWORD` | keystore 密码 |
+| `KEYSTORE_ALIAS` | 签名密钥别名 |
+| `KEYSTORE_ALIAS_PASSWORD` | 私钥密码 |
+
+`patches` 成为默认分支后，在 Actions 中手动运行 **Shizuku-Next patches**，选择 `patches` 并勾选 `sign_release`。签名任务在该次验证通过后重新重放，按上游 `signing.gradle` 构建 release。缺少任一项会使签名任务失败。日志输出与 keystore 证书核对过的公开 SHA-256 指纹。Actions artifact `shizuku-next-arm64-<补丁提交 SHA>` 包含通过 ABI 和签名验证的 APK。
+
+首次从上游或 debug 版迁移时，先备份需要保留的配置，再比对两个 APK 的签名证书。若证书不同，Android 会拒绝覆盖安装。需卸载旧包并安装维护版，旧应用数据会随卸载清除，安装后重新授予所需权限。以后用同一个签名证书和包名 `moe.shizuku.privileged.api`，并使用不低于已安装版本的 `versionCode` 覆盖安装。保管长期密钥和首次正式签名时的公开指纹。
+
+当前沿用上游 `14.0.43-next` 和 `git rev-list --count HEAD` 计算的 `versionCode` 2211。仅更新补丁时这个值保持相同。同证书的同码 APK 可用 `adb install -r` 重装，但依赖严格递增 `versionCode` 的更新渠道无法区分它们。打包追溯使用 artifact 的补丁提交 SHA。未来需要可识别的正式升级时，在补丁中明确提高 `versionCode` 并同已发版本核对。
+
+应用源自 [Shizuku-Next 固定上游](https://github.com/rushiranpise/Shizuku-Next/tree/503e71f4c686b09243e68eb55ab0ed48f46951ad)，按 [Apache-2.0](LICENSE) 许可。补丁结构参考 [LibreChat 补丁分支](https://github.com/Ricky-Hao/LibreChat/tree/061e22fef89260befa39f0e813f0b7e9f65ee846)，CI 签名接线参考 [sing-box](https://github.com/Ricky-Hao/sing-box/blob/678d3c3bdf163ad33209f990d79348a334c586b0/.github/workflows/build.yml)。
