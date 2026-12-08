@@ -1,11 +1,11 @@
-FROM eclipse-temurin:21-jdk-jammy@sha256:d8f38a1b0dd10ea48bfdd161614157d29ef6154ca86371446dcd54cadcda8faf
+FROM eclipse-temurin:21-jdk-noble@sha256:43151467884a80872f6b3683c08969a8d07188ce3d0c357da52bb7e931c350c1
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates curl file git jq openssh-client python3 ripgrep sudo unzip xz-utils \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 1000 vscode \
-    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash vscode \
+    && groupmod -n vscode ubuntu \
+    && usermod -l vscode -d /home/vscode -m ubuntu \
     && printf 'vscode ALL=(root) NOPASSWD:ALL\n' > /etc/sudoers.d/vscode \
     && chmod 0440 /etc/sudoers.d/vscode \
     && install -d -o vscode -g vscode /workspaces/Shizuku-Next
