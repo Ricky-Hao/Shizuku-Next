@@ -107,8 +107,427 @@ index 183e856e405acd4183b579d3e5c5b95bc80d0c9f..5a446a1e3796a700b7f9152db8b5a84c
 -}
 \ No newline at end of file
 +}
+diff --git a/manager/src/main/java/moe/shizuku/manager/adb/AdbKey.kt b/manager/src/main/java/moe/shizuku/manager/adb/AdbKey.kt
+index c12d019487d43cf15ef64c4fc98c21e59f4641d9..a8c0a5848d90592d9cb69e136af1fb06f3d9b2ca 100644
+--- a/manager/src/main/java/moe/shizuku/manager/adb/AdbKey.kt
++++ b/manager/src/main/java/moe/shizuku/manager/adb/AdbKey.kt
+@@ -41,23 +41,34 @@ import javax.net.ssl.X509ExtendedKeyManager
+ import javax.net.ssl.X509ExtendedTrustManager
+ 
+ private const val TAG = "AdbKey"
++private const val ANDROID_KEYSTORE = "AndroidKeyStore"
++private const val ENCRYPTION_KEY_ALIAS = "_adbkey_encryption_key_"
++private const val TRANSFORMATION = "AES/GCM/NoPadding"
+ 
+-class AdbKey(private val adbKeyStore: AdbKeyStore, name: String) {
++/** Which side made the AES key that wraps the ADB private key. */
++private const val MODE_KEYSTORE = "keystore"
++private const val MODE_SOFTWARE = "software"
++private const val PREF_ENCRYPTION_MODE = "adbkey_encryption_mode"
++private const val PREF_SOFTWARE_KEY = "adbkey_software_key"
++private const val PREF_PRIVATE_KEY = "adbkey"
+ 
+-    companion object {
++private const val IV_SIZE_IN_BYTES = 12
++private const val TAG_SIZE_IN_BYTES = 16
++
++private fun openAndroidKeyStore(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+ 
+-        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+-        private const val ENCRYPTION_KEY_ALIAS = "_adbkey_encryption_key_"
+-        private const val TRANSFORMATION = "AES/GCM/NoPadding"
++private fun KeyStore.readAdbWrappingKey(): Key? = getKey(ENCRYPTION_KEY_ALIAS, null)
+ 
+-        /** Which side made the AES key that wraps the ADB private key. */
+-        private const val MODE_KEYSTORE = "keystore"
+-        private const val MODE_SOFTWARE = "software"
+-        private const val PREF_ENCRYPTION_MODE = "adbkey_encryption_mode"
+-        private const val PREF_SOFTWARE_KEY = "adbkey_software_key"
++class AdbKey private constructor(private val privateKey: RSAPrivateKey, name: String) {
+ 
+-        private const val IV_SIZE_IN_BYTES = 12
+-        private const val TAG_SIZE_IN_BYTES = 16
++    constructor(adbKeyStore: AdbKeyStore, name: String) :
++        this(AdbKeyStorage(adbKeyStore).getOrCreatePrivateKey(), name)
++
++    companion object {
++
++        /** For hiding exit only: use the saved identity or fail without changing its storage. */
++        internal fun loadExisting(adbKeyStore: AdbKeyStore, name: String): AdbKey =
++            AdbKey(AdbKeyStorage(adbKeyStore).loadExistingPrivateKey(), name)
+ 
+         private val PADDING = byteArrayOf(
+                 0x00, 0x01, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+@@ -81,16 +92,10 @@ class AdbKey(private val adbKeyStore: AdbKeyStore, name: String) {
+                 0x04, 0x14)
+     }
+ 
+-    private val encryptionKey: Key
+-
+-    private val privateKey: RSAPrivateKey
+     private val publicKey: RSAPublicKey
+     private val certificate: X509Certificate
+ 
+     init {
+-        this.encryptionKey = getOrCreateEncryptionKey()
+-
+-        this.privateKey = getOrCreatePrivateKey()
+         this.publicKey = KeyFactory.getInstance("RSA").generatePublic(RSAPublicKeySpec(privateKey.modulus, RSAKeyGenParameterSpec.F4)) as RSAPublicKey
+ 
+         val signer = JcaContentSignerBuilder("SHA256withRSA").build(privateKey)
+@@ -104,14 +109,114 @@ class AdbKey(private val adbKeyStore: AdbKeyStore, name: String) {
+         ).build(signer)
+         this.certificate = CertificateFactory.getInstance("X.509")
+                 .generateCertificate(ByteArrayInputStream(x509Certificate.encoded)) as X509Certificate
+-
+-        Log.d(TAG, privateKey.toString())
+     }
+ 
+     val adbPublicKey: ByteArray by unsafeLazy {
+         publicKey.adbEncoded(name)
+     }
+ 
++    fun sign(data: ByteArray?): ByteArray {
++        val cipher = Cipher.getInstance("RSA/ECB/NoPadding")
++        cipher.init(Cipher.ENCRYPT_MODE, privateKey)
++        cipher.update(PADDING)
++        return cipher.doFinal(data)
++    }
++
++    private val keyManager
++        get() = object : X509ExtendedKeyManager() {
++            private val alias = "key"
++
++            override fun chooseClientAlias(keyTypes: Array<out String>, issuers: Array<out Principal>?, socket: Socket?): String? {
++                Log.d(TAG, "chooseClientAlias: keyType=${keyTypes.contentToString()}, issuers=${issuers?.contentToString()}")
++                for (keyType in keyTypes) {
++                    if (keyType == "RSA") return alias
++                }
++                return null
++            }
++
++            override fun getCertificateChain(alias: String?): Array<X509Certificate>? {
++                Log.d(TAG, "getCertificateChain: alias=$alias")
++                return if (alias == this.alias) arrayOf(certificate) else null
++            }
++
++            override fun getPrivateKey(alias: String?): PrivateKey? {
++                Log.d(TAG, "getPrivateKey: alias=$alias")
++                return if (alias == this.alias) privateKey else null
++            }
++
++            override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? {
++                return null
++            }
++
++            override fun getServerAliases(keyType: String, issuers: Array<out Principal>?): Array<String>? {
++                return null
++            }
++
++            override fun chooseServerAlias(keyType: String, issuers: Array<out Principal>?, socket: Socket?): String? {
++                return null
++            }
++        }
++
++
++    private val trustManager
++        get() =
++            @RequiresApi(Build.VERSION_CODES.R)
++            object : X509ExtendedTrustManager() {
++
++                @SuppressLint("TrustAllX509TrustManager")
++                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
++                }
++
++                @SuppressLint("TrustAllX509TrustManager")
++                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
++                }
++
++                @SuppressLint("TrustAllX509TrustManager")
++                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
++                }
++
++                @SuppressLint("TrustAllX509TrustManager")
++                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
++                }
++
++                @SuppressLint("TrustAllX509TrustManager")
++                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
++                }
++
++                @SuppressLint("TrustAllX509TrustManager")
++                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
++                }
++
++                override fun getAcceptedIssuers(): Array<X509Certificate> {
++                    return emptyArray()
++                }
++            }
++
++    @delegate:RequiresApi(Build.VERSION_CODES.R)
++    val sslContext: SSLContext by unsafeLazy {
++        val sslContext = SSLContext.getInstance("TLSv1.3")
++        sslContext.init(arrayOf(keyManager), arrayOf(trustManager), SecureRandom())
++        sslContext
++    }
++}
++
++internal class AdbKeyStorage(private val adbKeyStore: AdbKeyStore) {
++
++    private val aad = "adbkey".toByteArray().copyOf(16)
++
++    fun loadExistingPrivateKey(
++        readKeyStoreKey: () -> Key? = { openAndroidKeyStore().readAdbWrappingKey() }
++    ): RSAPrivateKey {
++        val ciphertext = adbKeyStore.getBytes(PREF_PRIVATE_KEY) ?: error("No saved ADB private key")
++        val encryptionKey = if (adbKeyStore.getString(PREF_ENCRYPTION_MODE) == MODE_SOFTWARE) {
++            readSoftwareEncryptionKey() ?: error("No saved ADB software wrapping key")
++        } else {
++            // Unmarked storage predates the software fallback and uses the same Keystore alias.
++            readKeyStoreKey() ?: error("No saved AndroidKeyStore ADB wrapping key")
++        }
++        return decryptPrivateKey(ciphertext, encryptionKey)
++    }
++
+     /**
+      * The key that encrypts the stored ADB private key.
+      *
+@@ -126,7 +231,7 @@ class AdbKey(private val adbKeyStore: AdbKeyStore, name: String) {
+      */
+     private fun getOrCreateEncryptionKey(): Key {
+         if (adbKeyStore.getString(PREF_ENCRYPTION_MODE) == MODE_SOFTWARE) {
+-            return softwareEncryptionKey()
++            return getOrCreateSoftwareEncryptionKey()
+         }
+ 
+         val fromKeyStore = runCatching { getOrCreateKeyStoreKey() }
+@@ -142,15 +247,13 @@ class AdbKey(private val adbKeyStore: AdbKeyStore, name: String) {
+         // Written before the key is made: a process killed in between would otherwise come back
+         // to the keystore and generate a new ADB key over the one it left here.
+         adbKeyStore.putString(PREF_ENCRYPTION_MODE, MODE_SOFTWARE)
+-        return softwareEncryptionKey()
++        return getOrCreateSoftwareEncryptionKey()
+     }
+ 
+     /** The keystore key, made when there is none. */
+     private fun getOrCreateKeyStoreKey(): Key {
+-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE)
+-        keyStore.load(null)
+-
+-        keyStore.getKey(ENCRYPTION_KEY_ALIAS, null)?.let { return it }
++        val keyStore = openAndroidKeyStore()
++        keyStore.readAdbWrappingKey()?.let { return it }
+ 
+         // Tried more than once because a KeyMint under load reports transient failures as the same
+         // exception, and a phone that answers this way three times is one to fall back on rather
+@@ -197,18 +300,19 @@ class AdbKey(private val adbKeyStore: AdbKeyStore, name: String) {
+      * Shizuku at all: the ADB private key is still not stored as plain text, and both halves stay
+      * inside this app's sandbox.
+      */
+-    private fun softwareEncryptionKey(): Key {
+-        adbKeyStore.getString(PREF_SOFTWARE_KEY)?.let { stored ->
+-            return SecretKeySpec(Base64.decode(stored, Base64.NO_WRAP), "AES")
+-        }
++    private fun getOrCreateSoftwareEncryptionKey(): Key {
++        readSoftwareEncryptionKey()?.let { return it }
+ 
+         val bytes = ByteArray(32)
+         SecureRandom().nextBytes(bytes)
+-        adbKeyStore.putString(PREF_SOFTWARE_KEY, String(Base64.encode(bytes, Base64.NO_WRAP)))
++        adbKeyStore.putBytes(PREF_SOFTWARE_KEY, bytes)
+         return SecretKeySpec(bytes, "AES")
+     }
+ 
+-    private fun encrypt(plaintext: ByteArray, aad: ByteArray?): ByteArray? {
++    private fun readSoftwareEncryptionKey(): Key? =
++        adbKeyStore.getBytes(PREF_SOFTWARE_KEY)?.let { SecretKeySpec(it, "AES") }
++
++    private fun encrypt(plaintext: ByteArray, encryptionKey: Key): ByteArray? {
+         if (plaintext.size > Int.MAX_VALUE - IV_SIZE_IN_BYTES - TAG_SIZE_IN_BYTES) {
+             return null
+         }
+@@ -221,30 +325,24 @@ class AdbKey(private val adbKeyStore: AdbKeyStore, name: String) {
+         return ciphertext
+     }
+ 
+-    private fun decrypt(ciphertext: ByteArray, aad: ByteArray?): ByteArray? {
+-        if (ciphertext.size < IV_SIZE_IN_BYTES + TAG_SIZE_IN_BYTES) {
+-            return null
++    private fun decryptPrivateKey(ciphertext: ByteArray, encryptionKey: Key): RSAPrivateKey {
++        check(ciphertext.size >= IV_SIZE_IN_BYTES + TAG_SIZE_IN_BYTES) {
++            "Stored ADB private key ciphertext is truncated"
+         }
+         val params = GCMParameterSpec(8 * TAG_SIZE_IN_BYTES, ciphertext, 0, IV_SIZE_IN_BYTES)
+         val cipher = Cipher.getInstance(TRANSFORMATION)
+         cipher.init(Cipher.DECRYPT_MODE, encryptionKey, params)
+         cipher.updateAAD(aad)
+-        return cipher.doFinal(ciphertext, IV_SIZE_IN_BYTES, ciphertext.size - IV_SIZE_IN_BYTES)
++        val plaintext = cipher.doFinal(ciphertext, IV_SIZE_IN_BYTES, ciphertext.size - IV_SIZE_IN_BYTES)
++        return KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(plaintext)) as RSAPrivateKey
+     }
+ 
+-    private fun getOrCreatePrivateKey(): RSAPrivateKey {
+-        var privateKey: RSAPrivateKey? = null
+-
+-        val aad = ByteArray(16)
+-        "adbkey".toByteArray().copyInto(aad)
+-
+-        var ciphertext = adbKeyStore.get()
++    fun getOrCreatePrivateKey(): RSAPrivateKey {
++        val encryptionKey = getOrCreateEncryptionKey()
++        val ciphertext = adbKeyStore.getBytes(PREF_PRIVATE_KEY)
+         if (ciphertext != null) {
+             try {
+-                val plaintext = decrypt(ciphertext, aad)
+-
+-                val keyFactory = KeyFactory.getInstance("RSA")
+-                privateKey = keyFactory.generatePrivate(PKCS8EncodedKeySpec(plaintext)) as RSAPrivateKey
++                return decryptPrivateKey(ciphertext, encryptionKey)
+             } catch (e: Exception) {
+                 // A key that cannot be read is not a key that does not exist, and before the first
+                 // unlock the keystore may well not be able to read it yet. Generating a new one here
+@@ -260,112 +358,20 @@ class AdbKey(private val adbKeyStore: AdbKeyStore, name: String) {
+                 }
+             }
+         }
+-        if (privateKey == null) {
+-            val keyPairGenerator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_RSA)
+-            keyPairGenerator.initialize(RSAKeyGenParameterSpec(2048, RSAKeyGenParameterSpec.F4))
+-            val keyPair = keyPairGenerator.generateKeyPair()
+-            privateKey = keyPair.private as RSAPrivateKey
+-
+-            ciphertext = encrypt(privateKey.encoded, aad)
+-            if (ciphertext != null) {
+-                adbKeyStore.put(ciphertext)
+-            }
+-        }
++        val keyPairGenerator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_RSA)
++        keyPairGenerator.initialize(RSAKeyGenParameterSpec(2048, RSAKeyGenParameterSpec.F4))
++        val privateKey = keyPairGenerator.generateKeyPair().private as RSAPrivateKey
++        encrypt(privateKey.encoded, encryptionKey)?.let { adbKeyStore.putBytes(PREF_PRIVATE_KEY, it) }
+         return privateKey
+     }
+-
+-    fun sign(data: ByteArray?): ByteArray {
+-        val cipher = Cipher.getInstance("RSA/ECB/NoPadding")
+-        cipher.init(Cipher.ENCRYPT_MODE, privateKey)
+-        cipher.update(PADDING)
+-        return cipher.doFinal(data)
+-    }
+-
+-    private val keyManager
+-        get() = object : X509ExtendedKeyManager() {
+-            private val alias = "key"
+-
+-            override fun chooseClientAlias(keyTypes: Array<out String>, issuers: Array<out Principal>?, socket: Socket?): String? {
+-                Log.d(TAG, "chooseClientAlias: keyType=${keyTypes.contentToString()}, issuers=${issuers?.contentToString()}")
+-                for (keyType in keyTypes) {
+-                    if (keyType == "RSA") return alias
+-                }
+-                return null
+-            }
+-
+-            override fun getCertificateChain(alias: String?): Array<X509Certificate>? {
+-                Log.d(TAG, "getCertificateChain: alias=$alias")
+-                return if (alias == this.alias) arrayOf(certificate) else null
+-            }
+-
+-            override fun getPrivateKey(alias: String?): PrivateKey? {
+-                Log.d(TAG, "getPrivateKey: alias=$alias")
+-                return if (alias == this.alias) privateKey else null
+-            }
+-
+-            override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? {
+-                return null
+-            }
+-
+-            override fun getServerAliases(keyType: String, issuers: Array<out Principal>?): Array<String>? {
+-                return null
+-            }
+-
+-            override fun chooseServerAlias(keyType: String, issuers: Array<out Principal>?, socket: Socket?): String? {
+-                return null
+-            }
+-        }
+-
+-
+-    private val trustManager
+-        get() =
+-            @RequiresApi(Build.VERSION_CODES.R)
+-            object : X509ExtendedTrustManager() {
+-
+-                @SuppressLint("TrustAllX509TrustManager")
+-                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
+-                }
+-
+-                @SuppressLint("TrustAllX509TrustManager")
+-                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
+-                }
+-
+-                @SuppressLint("TrustAllX509TrustManager")
+-                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+-                }
+-
+-                @SuppressLint("TrustAllX509TrustManager")
+-                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
+-                }
+-
+-                @SuppressLint("TrustAllX509TrustManager")
+-                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
+-                }
+-
+-                @SuppressLint("TrustAllX509TrustManager")
+-                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+-                }
+-
+-                override fun getAcceptedIssuers(): Array<X509Certificate> {
+-                    return emptyArray()
+-                }
+-            }
+-
+-    @delegate:RequiresApi(Build.VERSION_CODES.R)
+-    val sslContext: SSLContext by unsafeLazy {
+-        val sslContext = SSLContext.getInstance("TLSv1.3")
+-        sslContext.init(arrayOf(keyManager), arrayOf(trustManager), SecureRandom())
+-        sslContext
+-    }
+ }
+ 
+ interface AdbKeyStore {
+ 
+-    fun put(bytes: ByteArray)
++    fun putBytes(key: String, bytes: ByteArray)
+ 
+-    fun get(): ByteArray?
++    fun getBytes(key: String): ByteArray?
+ 
+-    /** A value kept with the key, for the encryption mode and the software key itself. */
+     fun getString(key: String): String?
+ 
+     fun putString(key: String, value: String)
+@@ -373,16 +379,12 @@ interface AdbKeyStore {
+ 
+ class PreferenceAdbKeyStore(private val preference: SharedPreferences) : AdbKeyStore {
+ 
+-    private val preferenceKey = "adbkey"
+-
+-    override fun put(bytes: ByteArray) {
+-        preference.edit { putString(preferenceKey, String(Base64.encode(bytes, Base64.NO_WRAP))) }
++    override fun putBytes(key: String, bytes: ByteArray) {
++        putString(key, String(Base64.encode(bytes, Base64.NO_WRAP)))
+     }
+ 
+-    override fun get(): ByteArray? {
+-        if (!preference.contains(preferenceKey)) return null
+-        return Base64.decode(preference.getString(preferenceKey, null), Base64.NO_WRAP)
+-    }
++    override fun getBytes(key: String): ByteArray? =
++        getString(key)?.let { Base64.decode(it, Base64.NO_WRAP) }
+ 
+     override fun getString(key: String): String? = preference.getString(key, null)
+ 
 diff --git a/manager/src/main/java/moe/shizuku/manager/adb/AdbStarter.kt b/manager/src/main/java/moe/shizuku/manager/adb/AdbStarter.kt
-index 409a6188d9fef6d8f5a6c5039302f4dbc2fcc864..773f3c976abdcf2a8f8972d4a515c7e6be0b149a 100644
+index 409a6188d9fef6d8f5a6c5039302f4dbc2fcc864..071469c8f60b772005e376139660158da29c997b 100644
 --- a/manager/src/main/java/moe/shizuku/manager/adb/AdbStarter.kt
 +++ b/manager/src/main/java/moe/shizuku/manager/adb/AdbStarter.kt
 @@ -12,10 +12,14 @@ import java.net.SocketException
@@ -148,11 +567,11 @@ index 409a6188d9fef6d8f5a6c5039302f4dbc2fcc864..773f3c976abdcf2a8f8972d4a515c7e6
 -            val key = runCatching { AdbKey(PreferenceAdbKeyStore(ShizukuSettings.getPreferences()), "shizuku") }
 +            val key = runCatching {
 +                val store = PreferenceAdbKeyStore(ShizukuSettings.getPreferences())
-+                val existingOnly = if (hidingExitMayStart == null) store else object : AdbKeyStore by store {
-+                    override fun put(bytes: ByteArray) = error("An existing ADB key is required")
-+                    override fun putString(key: String, value: String) = error("An existing ADB key is required")
++                if (hidingExitMayStart == null) {
++                    AdbKey(store, "shizuku")
++                } else {
++                    AdbKey.loadExisting(store, "shizuku")
 +                }
-+                AdbKey(existingOnly, "shizuku")
 +            }
                  .getOrElse {
                      if (it is CancellationException) throw it
@@ -4969,6 +5388,153 @@ index 0000000000000000000000000000000000000000..189861ef50fa802b9c3a72ce639e65ba
 +    <string name="hiding_reconnect_manual">This start mode needs a manual Shizuku connection. Connect it and retry exit.</string>
 +    <string name="hiding_reconnect_user_stop">Shizuku was stopped manually. Start it yourself, then retry exit.</string>
 +</resources>
+diff --git a/manager/src/test/java/moe/shizuku/manager/adb/AdbKeyStorageTest.kt b/manager/src/test/java/moe/shizuku/manager/adb/AdbKeyStorageTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..84525833825631670d94ec05bf9474b4b2652507
+--- /dev/null
++++ b/manager/src/test/java/moe/shizuku/manager/adb/AdbKeyStorageTest.kt
+@@ -0,0 +1,141 @@
++package moe.shizuku.manager.adb
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertSame
++import org.junit.Assert.assertThrows
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import java.security.GeneralSecurityException
++import java.security.Key
++import java.security.KeyPairGenerator
++import java.security.KeyStoreException
++import java.security.PrivateKey
++import java.security.Signature
++import javax.crypto.Cipher
++import javax.crypto.spec.SecretKeySpec
++
++class AdbKeyStorageTest {
++    @Test
++    fun savedKeystoreIdentityLoadsWithoutWritingTheModeMarker() {
++        val storage = AdbKeyStorage(StoredKeys("keystore", wrapFixture()))
++        assertFixtureIdentity(storage.loadExistingPrivateKey { wrappingKey })
++    }
++
++    @Test
++    fun legacyIdentityLoadsWithoutAddingAModeMarker() {
++        val storage = AdbKeyStorage(StoredKeys(null, wrapFixture()))
++        assertFixtureIdentity(storage.loadExistingPrivateKey { wrappingKey })
++    }
++
++    @Test
++    fun savedSoftwareIdentityDoesNotReadTheKeystore() {
++        val storage = AdbKeyStorage(StoredKeys("software", wrapFixture(), wrappingKey.encoded))
++        assertFixtureIdentity(storage.loadExistingPrivateKey(::unexpectedKeystoreRead))
++    }
++
++    @Test
++    fun missingIdentityDoesNotReadOrCreateAWrappingKey() {
++        val failure = assertThrows(IllegalStateException::class.java) {
++            AdbKeyStorage(StoredKeys("keystore")).loadExistingPrivateKey(::unexpectedKeystoreRead)
++        }
++        assertEquals("No saved ADB private key", failure.message)
++    }
++
++    @Test
++    fun missingKeystoreKeyDoesNotSwitchToSoftware() {
++        val storage = AdbKeyStorage(StoredKeys("keystore", wrapFixture(), wrappingKey.encoded))
++        val failure = assertThrows(IllegalStateException::class.java) {
++            storage.loadExistingPrivateKey { null }
++        }
++        assertEquals("No saved AndroidKeyStore ADB wrapping key", failure.message)
++    }
++
++    @Test
++    fun unavailableKeystorePreservesTheReadFailure() {
++        val storage = AdbKeyStorage(StoredKeys("keystore", wrapFixture()))
++        val unavailable = KeyStoreException("fixture is unavailable")
++        assertSame(unavailable, assertThrows(KeyStoreException::class.java) {
++            storage.loadExistingPrivateKey { throw unavailable }
++        })
++    }
++
++    @Test
++    fun missingSoftwareKeyDoesNotReadTheKeystoreOrCreateAKey() {
++        val storage = AdbKeyStorage(StoredKeys("software", wrapFixture()))
++        val failure = assertThrows(IllegalStateException::class.java) {
++            storage.loadExistingPrivateKey(::unexpectedKeystoreRead)
++        }
++        assertEquals("No saved ADB software wrapping key", failure.message)
++    }
++
++    @Test
++    fun unreadableIdentityIsNotReplaced() {
++        val ciphertext = wrapFixture().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
++        val storage = AdbKeyStorage(StoredKeys("software", ciphertext, wrappingKey.encoded))
++        assertThrows(GeneralSecurityException::class.java) {
++            storage.loadExistingPrivateKey(::unexpectedKeystoreRead)
++        }
++    }
++
++    @Test
++    fun normalInitializationStillCreatesAndSavesAMissingIdentity() {
++        val store = StoredKeys("software", softwareKey = wrappingKey.encoded, allowCreate = true)
++        val storage = AdbKeyStorage(store)
++        val created = storage.getOrCreatePrivateKey()
++        val reloaded = storage.loadExistingPrivateKey(::unexpectedKeystoreRead)
++        assertTrue(created.encoded.contentEquals(reloaded.encoded))
++    }
++
++    private class StoredKeys(
++        private val mode: String?,
++        private var ciphertext: ByteArray? = null,
++        private val softwareKey: ByteArray? = null,
++        private val allowCreate: Boolean = false
++    ) : AdbKeyStore {
++        override fun getBytes(key: String): ByteArray? = when (key) {
++            "adbkey" -> ciphertext
++            "adbkey_software_key" -> softwareKey
++            else -> throw AssertionError("Unexpected read: $key")
++        }
++
++        override fun getString(key: String): String? {
++            assertEquals("adbkey_encryption_mode", key)
++            return mode
++        }
++
++        override fun putString(key: String, value: String) {
++            throw AssertionError("Unexpected write: $key")
++        }
++
++        override fun putBytes(key: String, bytes: ByteArray) {
++            if (!allowCreate || key != "adbkey" || ciphertext != null) {
++                throw AssertionError("Unexpected write: $key")
++            }
++            ciphertext = bytes
++        }
++    }
++
++    private companion object {
++        val identity by lazy { KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair() }
++        val wrappingKey = SecretKeySpec(ByteArray(32) { it.toByte() }, "AES")
++        val challenge = "synthetic ADB challenge".toByteArray()
++
++        fun unexpectedKeystoreRead(): Key? = throw AssertionError("Unexpected Keystore read")
++
++        // Historical format: IV followed by GCM ciphertext and tag; the plaintext is PKCS#8.
++        fun wrapFixture(): ByteArray = Cipher.getInstance("AES/GCM/NoPadding").run {
++            init(Cipher.ENCRYPT_MODE, wrappingKey)
++            updateAAD("adbkey".toByteArray().copyOf(16))
++            iv + doFinal(identity.private.encoded)
++        }
++
++        fun assertFixtureIdentity(key: PrivateKey) = Signature.getInstance("SHA256withRSA").run {
++            initSign(key)
++            update(challenge)
++            val signature = sign()
++            initVerify(identity.public)
++            update(challenge)
++            assertTrue("The saved identity must sign the challenge", verify(signature))
++        }
++    }
++}
 diff --git a/manager/src/test/java/moe/shizuku/manager/manage/HidingSessionTest.kt b/manager/src/test/java/moe/shizuku/manager/manage/HidingSessionTest.kt
 new file mode 100644
 index 0000000000000000000000000000000000000000..ff5749b029cabb39adb65cfc06b82ff480d10cb8

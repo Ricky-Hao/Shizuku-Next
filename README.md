@@ -48,6 +48,6 @@ python3 tools/verify-abi.py ../shizuku-next-app/manager/build/outputs/apk/debug/
 
 首次从上游或 debug 版迁移时，先备份需要保留的配置，再比对两个 APK 的签名证书。若证书不同，Android 会拒绝覆盖安装。需卸载旧包并安装维护版，旧应用数据会随卸载清除，安装后重新授予所需权限。以后用同一个签名证书和包名 `moe.shizuku.privileged.api`，并使用不低于已安装版本的 `versionCode` 覆盖安装。保管长期密钥和首次正式签名时的公开指纹。
 
-当前版本为 `14.0.43-next.3`，`versionCode` 为 2214（`.2` 为 2213，`.1` 为 2212）。本版修复 Android 17 上设置读回正则初始化导致的管理界面闪退，不改变三个调试开关的读回行为。release 文件名为 `shizuku-v14.0.43-next.3-release.apk`，仅包含 `arm64-v8a` 原生库。打包追溯使用 artifact 的补丁提交 SHA。下次发布时，在补丁中提高 `versionCode` 并同已发版本核对。读回失败处理和设备验收范围见[隐藏会话补丁说明](patches/hiding-restore-delay/README.md)。
+当前版本为 `14.0.43-next.4`，`versionCode` 为 2215（`.3` 为 2214）。本版修复断线退出时误拒已保存的 ADB 身份，保留 Android 17 本地设置读回与 ICU 修复。release 文件名为 `shizuku-v14.0.43-next.4-release.apk`，仅包含 `arm64-v8a` 原生库。打包追溯使用 artifact 的补丁提交 SHA。下次发布时，在补丁中提高 `versionCode` 并同已发版本核对。退出失败处理和设备验收范围见[隐藏会话补丁说明](patches/hiding-restore-delay/README.md)。
 
 应用源自 [Shizuku-Next 固定上游](https://github.com/rushiranpise/Shizuku-Next/tree/503e71f4c686b09243e68eb55ab0ed48f46951ad)，按 [Apache-2.0](LICENSE) 许可。补丁结构参考 [LibreChat 补丁分支](https://github.com/Ricky-Hao/LibreChat/tree/061e22fef89260befa39f0e813f0b7e9f65ee846)，CI 签名接线参考 [sing-box](https://github.com/Ricky-Hao/sing-box/blob/678d3c3bdf163ad33209f990d79348a334c586b0/.github/workflows/build.yml)。

@@ -1,6 +1,6 @@
 # 隐藏会话与延迟退出
 
-`14.0.43-next.3` 支持六类规则，包括开发者选项总开关、USB 调试、无线调试、无障碍、私人 DNS 和 VPN。Shizuku 的受控打开入口先检查权限和读回是否可用，在写入前保存原值并在启动前确认所选规则。写入或确认失败时取消启动，尽力撤销本次改动。恢复无法确认时保留记录供重试。系统桌面的直接打开在事后观测，启用“重新启动应用”时，跳板执行同样的启动前确认。
+`14.0.43-next.4` 支持六类规则，包括开发者选项总开关、USB 调试、无线调试、无障碍、私人 DNS 和 VPN。Shizuku 的受控打开入口先检查权限和读回是否可用，在写入前保存原值并在启动前确认所选规则。写入或确认失败时取消启动，尽力撤销本次改动。恢复无法确认时保留记录供重试。系统桌面的直接打开在事后观测，启用“重新启动应用”时，跳板执行同样的启动前确认。
 
 Android 17（API 37）起，普通 `Settings.Global` 读取可能返回伪零。应用以自己的 UID 和已有 `DUMP` 权限运行短时 `/system/bin/dumpsys -t 2 settings`。AOSP 允许应用域执行该系统二进制并查找 `settings` 服务。`SettingsService` 检查调用方的 `DUMP` 权限，`SettingsProvider` 在锁内输出全局设置的真实值。[公开读取的遮蔽逻辑](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/core/java/android/provider/Settings.java#3846) · [SettingsService](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/packages/SettingsProvider/src/com/android/providers/settings/SettingsService.java#57) · [SettingsProvider](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/packages/SettingsProvider/src/com/android/providers/settings/SettingsProvider.java#974) · [应用域执行规则](https://android.googlesource.com/platform/system/sepolicy/+/refs/heads/android17-release/private/app.te#333) · [服务类型](https://android.googlesource.com/platform/system/sepolicy/+/refs/heads/android17-release/public/service.te#235) · [服务查找规则](https://android.googlesource.com/platform/system/sepolicy/+/refs/heads/android17-release/private/untrusted_app_all.te#94)
 
@@ -12,10 +12,14 @@ Android 17（API 37）起，普通 `Settings.Global` 读取可能返回伪零。
 
 断线退出最多等待 15 秒取得可用 Binder。重连使用当前运行或配置的启动方式，仅临时开启既有已授权 ADB 连接所需的开关，已有 Root 授权时无需开启调试。“无 Wi-Fi 启动”（`WIRELESS_NO_NETWORK`）先开启 USB 调试唤起 adbd，优先使用已有经典 TCP 端口，即使上次使用 TLS。经典连接不可用且尚未发出启动命令时，再尝试无线调试及现有 TLS 连接。每个临时开关在写入前单独保存回滚值，开发者选项总开关保持原状态。重连沿用已有端口配置、本机服务发现和授权密钥。启动命令发出后继续等待可用 Binder。15 秒到期仍会执行回滚，随后在命令发出的 30 秒内避免重复启动。
 
+`.4` 的退出重连只读加载应用已保存的 ADB 身份，支持 Android Keystore（含没有模式标记的旧记录）和已标记的软件包装。即使 Keystore 已有可用密钥，也不再写模式标记。此路径不创建或替换密钥，不迁移存储，也不重新配对。身份缺失或不可读时，退出仍会尝试回滚临时开关，并保留会话成员与原值供重试。普通启动和配对仍用原有初始化路径。
+
 当前网络无法提供既有连接、用户已手动停止 Shizuku、强行停止或读回失败时，保留恢复记录，尝试撤回全部临时调试改动并提供手动重试。自动退出失败后暂停重试。退出仍需要可用 Binder 来强行停止会话成员或恢复 VPN。Android 17 无无线网络时，自动重连需要已授权且可用的经典 TCP 连接，无现成授权路线时需要手动连接。调试开关随恢复或临时回滚导致 Binder 断开后，应用仍可在本地确认设置。VPN 需要能确认当前用户的 VPN 客户端及其连接状态。
 
 `HidingSessionTest` 使用中性应用样例覆盖计时与取消、多个会话成员的退出顺序、停止失败及重试、无 Wi-Fi 路线选择、双开关回滚、重连超时、迟到 Binder 后的重试和旧值读取。`HidingSettingsReaderTest` 使用符合 AOSP 17 文本格式的中性样例，覆盖完整表读回、错误响应、真实原值和模拟 Binder 断开后的确认。
 
+`AdbKeyStorageTest` 使用合成密钥、模拟 Keystore 读取和内存存储验证只读加载。当前 Keystore、无标记的旧 Keystore 和软件模式都必须由夹具的原身份完成签名；身份缺失或不可读时不得写入或创建替代身份。
+
 `.3` 对 `{null}` 的右花括号补齐转义，避免 Android ICU 在初始化时拒绝编译正则。整值匹配、首个捕获组和设置值解析均保持不变。安装 PyICU（如 Ubuntu 的 `python3-icu`）后，可在重放的应用根目录运行 `python3 manager/src/test/python/test_hiding_debug_value_icu.py -v`，用宿主机 ICU 验证旧模式拒绝编译、当前源码模式能编译，并检查合法值、畸形值和捕获组。该测试不需要设备。
 
-Android 17 实机 ROM 上的应用域读回与会话行为待验。正式 ARM64 包发布后，由用户在无 Wi-Fi 启动场景用中性应用确认三项开关的受控打开、失败回滚、断线重连、通知退出和强停后的原值恢复。设备上的桌面直接打开、跨应用切换和回到前台也有待验证。
+Android 17 实机 ROM 上的应用域读回与会话行为待验。正式 ARM64 包发布后，由用户在无 Wi-Fi 启动场景用中性应用确认三项开关的受控打开、失败回滚、使用已有身份断线重连、通知退出和强停后的原值恢复。设备上的桌面直接打开、跨应用切换和回到前台也有待验证。
