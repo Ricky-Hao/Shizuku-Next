@@ -60,6 +60,8 @@ python3 tools/verify-abi.py ../shizuku-next-app/manager/build/outputs/apk/debug/
 
 英文和繁体中文使用对应的简短文案。手动结束只影响当次会话，成功后继续监控。旧的暂停机制和“恢复隐藏”入口已移除，升级后忽略旧暂停标记。旧恢复记录和失败重试入口保留，详见[隐藏会话补丁说明](patches/hiding-restore-delay/README.md)。
 
+本地通知修复不更改版本号。Android 8.0 起，可在系统的 Shizuku 通知设置中分别调整「隐藏（空闲监控）」和「隐藏」，无需应用内开关。见[系统通知类别](patches/hiding-restore-delay/README.md#系统通知类别)。
+
 `.5` 修复无障碍恢复和失败回滚的读回确认：按组件集合核对服务列表，在同一个 3 秒窗口内确认已保存的无障碍设置。
 
 `.4` 修复断线退出时误拒已保存的 ADB 身份，保留 Android 17 本地设置读回与 ICU 修复。

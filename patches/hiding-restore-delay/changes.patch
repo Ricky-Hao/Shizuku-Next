@@ -3581,10 +3581,17 @@ index 676e7b874c276c4686eae97dde994b1dccd8a641..da309df9c17a19544732c785f77e0bfc
 \ No newline at end of file
 +}
 diff --git a/manager/src/main/java/moe/shizuku/manager/service/HidingWatchService.kt b/manager/src/main/java/moe/shizuku/manager/service/HidingWatchService.kt
-index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe00e6ceef 100644
+index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..6cde8c316bb6e8650eb8c9b63fd707a97a1a38bd 100644
 --- a/manager/src/main/java/moe/shizuku/manager/service/HidingWatchService.kt
 +++ b/manager/src/main/java/moe/shizuku/manager/service/HidingWatchService.kt
-@@ -9,10 +9,9 @@ import android.content.Intent
+@@ -1,6 +1,5 @@
+ package moe.shizuku.manager.service
+ 
+-import android.app.Notification
+ import android.app.NotificationManager
+ import android.app.PendingIntent
+ import android.app.Service
+@@ -9,10 +8,9 @@ import android.content.Intent
  import android.content.pm.ServiceInfo
  import android.os.Build
  import android.os.IBinder
@@ -3596,9 +3603,11 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe
  import kotlinx.coroutines.CoroutineScope
  import kotlinx.coroutines.Dispatchers
  import kotlinx.coroutines.Job
-@@ -22,106 +21,45 @@ import kotlinx.coroutines.delay
+@@ -21,107 +19,45 @@ import kotlinx.coroutines.cancel
+ import kotlinx.coroutines.delay
  import kotlinx.coroutines.isActive
  import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
  import java.util.concurrent.atomic.AtomicBoolean
 -import java.util.concurrent.atomic.AtomicReference
  import kotlin.concurrent.thread
@@ -3645,8 +3654,8 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe
      companion object {
          private const val TAG = AppConstants.TAG
 -
-         private const val CHANNEL_ID = "hiding"
-         private const val NOTIFICATION_ID = 1452
+-        private const val CHANNEL_ID = "hiding"
+-        private const val NOTIFICATION_ID = 1452
 -
          private const val POLL_MS = 1200L
 +        private val running = AtomicBoolean(false)
@@ -3712,7 +3721,7 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe
          fun startIfArmed(context: Context, reason: String) {
              if (!context.isUserUnlockedCompat() || !isArmed()) return
              val app = context.applicationContext
-@@ -135,411 +73,129 @@ class HidingWatchService : Service() {
+@@ -135,411 +71,172 @@ class HidingWatchService : Service() {
              runCatching { context.stopService(Intent(context, HidingWatchService::class.java)) }
          }
  
@@ -3786,6 +3795,7 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe
 -     */
 -    private var restartedFor: String? = null
 +    private var manualExit: Job? = null
++    private var foregroundChannel: HidingWatchChannel? = null
  
      override fun onBind(intent: Intent?): IBinder? = null
  
@@ -3805,26 +3815,25 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe
 -            hidingFor = null,
 -            paused = Hiding.isPaused(),
 -            forcingDark = ForceDark.isApplied()
-+        getSystemService(NotificationManager::class.java).createChannelCompat(
-+            CHANNEL_ID, getString(R.string.hiding_notification_channel),
-+            NotificationManager.IMPORTANCE_LOW, showBadge = false
-         )
+-        )
 -        // The type argument arrived with Android 10 (API 29); below it the two-argument call
 -        // is the only one there is, and it is also the only one that is legal there.
-+        val initial = notification()
-         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
 -            startForeground(
 -                NOTIFICATION_ID,
 -                notification,
 -                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
--            )
-+            startForeground(NOTIFICATION_ID, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-         } else {
++        val notifications = getSystemService(NotificationManager::class.java)
++        for (channel in HidingWatchChannel.entries) {
++            notifications.createChannelCompat(
++                channel.id, getString(channel.nameRes), NotificationManager.IMPORTANCE_LOW, showBadge = false
+             )
+-        } else {
 -            startForeground(NOTIFICATION_ID, notification)
-+            startForeground(NOTIFICATION_ID, initial)
          }
 -
 -        watching = scope.launch { watch() }
++        publishState()
 +        scope.launch { HidingGrants.ensureQuietly() }
 +        scope.launch { watch() }
      }
@@ -3854,6 +3863,13 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe
 -        // shell is already gone, restore keeps its saved base and the next watch tries again.
 -        runCatching { RotationOverride.restore() }
          scope.cancel()
++        // A final notify() may have raced with Android stopping the service. Clean up both
++        // watch IDs in case the channel was also changing at the time.
++        val notifications = getSystemService(NotificationManager::class.java)
++        for (channel in HidingWatchChannel.entries) {
++            runCatching { notifications?.cancel(channel.notificationId) }
++                .onFailure { e -> Diag.warn(TAG, "could not clean up the watch notification", e) }
++        }
 +        runCatching { RotationOverride.restore() }
          super.onDestroy()
      }
@@ -3999,12 +4015,16 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe
 -                Hiding.isHidden(signal) -> "${signal.name}=HIDDEN"
 -                else -> "${signal.name}=visible"
 -            }
--        }
++    private suspend fun notifyState() = withContext(Dispatchers.Main.immediate) {
++        // Sample and publish in order for both the poll and manual exit, and don't post after onDestroy.
++        try {
++            publishState()
++        } catch (e: RuntimeException) {
++            Diag.warn(TAG, "could not update the watch notification", e)
+         }
 -        if (state == lastLoggedState) return
 -        lastLoggedState = state
 -        Diag.info(TAG, "hiding for ${hidingFor ?: "nothing"} | $state")
-+    private fun notifyState() {
-+        runCatching { getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification()) }
      }
  
 -    /**
@@ -4039,7 +4059,28 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe
 -    private fun notify(notification: Notification) {
 -        runCatching {
 -            getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification)
--        }
++    private fun publishState() {
++        val failure = Hiding.failure()
++        if (holding() || failure != null) {
++            val hasMembers = Hiding.hasSessionMembers()
++            val legacy = Hiding.legacyRecoveryLabels()
++            val unavailable = hasMembers && !Hiding.canWatch()
++            val title = if (failure != null || legacy != null || !hasMembers || unavailable)
++                R.string.hiding_exit_failed_title else R.string.hiding_notification_title
++            val text = failure ?: when {
++                legacy != null -> getString(R.string.hiding_legacy_unknown, legacy)
++                !hasMembers -> getString(R.string.hiding_legacy_saved)
++                unavailable -> getString(R.string.hiding_foreground_unavailable)
++                else -> getString(R.string.hiding_session_notification)
++            }
++            val action = when {
++                failure != null -> R.string.hiding_retry_exit
++                legacy != null || !hasMembers -> R.string.hiding_restore
++                else -> R.string.hiding_exit
++            }
++            publishNotification(title, text, action)
++            return
+         }
 -    }
 -
 -    private fun channel() {
@@ -4067,11 +4108,8 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe
 -            Intent(this, MainActivity::class.java),
 -            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
 -        )
--
-+    private fun notification(): Notification {
-+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
-+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+ 
+-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
 -            .setSmallIcon(R.drawable.ic_system_icon)
 -            .setContentIntent(open)
 -            .setOngoing(true)
@@ -4089,8 +4127,22 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe
 -                    broadcast(Hiding.ACTION_RESUME_HIDING, 1)
 -                )
 -            return builder.build()
--        }
--
++        val rotating = RotationOverride.applied()
++        val (title, text) = when {
++            Hiding.hasWorkToDo() -> if (Hiding.canWatch()) {
++                R.string.hiding_notification_idle_title to getString(R.string.hiding_notification_watching)
++            } else R.string.hiding_notification_stopped_title to getString(R.string.hiding_foreground_unavailable)
++            rotating != null -> R.string.rotation_notification_title to
++                getString(R.string.rotation_notification_text, rotating.packageName)
++            RotationOverride.hasForceWork() -> R.string.rotation_notification_watching_title to
++                getString(R.string.rotation_notification_watching)
++            else -> R.string.force_dark_notification_title to getString(
++                if (ForceDark.isApplied()) R.string.force_dark_notification_text else R.string.force_dark_notification_watching
++            )
+         }
++        publishNotification(title, text)
++    }
+ 
 -        if (paused) {
 -            builder
 -                .setContentTitle(getString(R.string.hiding_notification_paused_title))
@@ -4101,8 +4153,18 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe
 -                    broadcast(Hiding.ACTION_RESUME_HIDING, 1)
 -                )
 -            return builder.build()
--        }
--
++    private fun publishNotification(title: Int, text: String, action: Int? = null) {
++        val channel = HidingWatchChannel.forTitle(title, Build.VERSION.SDK_INT)
++        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
++            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
++        val builder = NotificationCompat.Builder(this, channel.id)
++            .setSmallIcon(R.drawable.ic_system_icon).setContentIntent(open).setOngoing(true)
++            .setContentTitle(getString(title)).setContentText(text)
++        if (action != null) {
++            builder.setStyle(NotificationCompat.BigTextStyle().bigText(text))
++                .addAction(0, getString(action), restoreIntent())
+         }
+ 
 -        // Two states and two sentences, because they are not the same news: a notification that
 -        // says the settings are hidden while they are not would have the user looking for a
 -        // problem that is not there.
@@ -4122,21 +4184,7 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe
 -                rotating != null -> R.string.rotation_notification_title
 -                rotationWaiting -> R.string.rotation_notification_watching_title
 -                else -> R.string.force_dark_notification_title
-+            .setSmallIcon(R.drawable.ic_system_icon).setContentIntent(open).setOngoing(true)
-+
-+        val failure = Hiding.failure()
-+        if (holding() || failure != null) {
-+            val hasMembers = Hiding.hasSessionMembers()
-+            val legacy = Hiding.legacyRecoveryLabels()
-+            val unavailable = hasMembers && !Hiding.canWatch()
-+            val title = if (failure != null || legacy != null || !hasMembers || unavailable)
-+                R.string.hiding_exit_failed_title else R.string.hiding_notification_title
-+            val text = failure ?: when {
-+                legacy != null -> getString(R.string.hiding_legacy_unknown, legacy)
-+                !hasMembers -> getString(R.string.hiding_legacy_saved)
-+                unavailable -> getString(R.string.hiding_foreground_unavailable)
-+                else -> getString(R.string.hiding_session_notification)
-             }
+-            }
 -            val text = when {
 -                hiding -> getString(R.string.hiding_notification_watching)
 -                rotating != null -> getString(
@@ -4146,20 +4194,24 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe
 -                rotationWaiting -> getString(R.string.rotation_notification_watching)
 -                forcingDark -> getString(R.string.force_dark_notification_text)
 -                else -> getString(R.string.force_dark_notification_watching)
-+            val action = when {
-+                failure != null -> R.string.hiding_retry_exit
-+                legacy != null || !hasMembers -> R.string.hiding_restore
-+                else -> R.string.hiding_exit
++        val notification = builder.build()
++        if (channel == foregroundChannel) {
++            getSystemService(NotificationManager::class.java)?.notify(channel.notificationId, notification)
++        } else {
++            // With a different ID, Android replaces the service's old notification even if
++            // the user has turned off the destination channel. The service stays foreground.
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++                startForeground(channel.notificationId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
++            } else {
++                startForeground(channel.notificationId, notification)
              }
 -            builder
 -                .setContentTitle(getString(title))
 -                .setContentText(text)
 -            return builder.build()
-+            return builder.setContentTitle(getString(title)).setContentText(text)
-+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-+                .addAction(0, getString(action), restoreIntent()).build()
++            foregroundChannel = channel
          }
- 
+-
 -        builder
 -            .setContentTitle(getString(R.string.hiding_notification_title))
 -            .setContentText(getString(R.string.hiding_notification_text))
@@ -4167,22 +4219,9 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe
 -                0,
 -                getString(R.string.hiding_restore),
 -                broadcast(Hiding.ACTION_RESTORE_HIDING, 0)
-+        val rotating = RotationOverride.applied()
-+        val (title, text) = when {
-+            Hiding.hasWorkToDo() -> if (Hiding.canWatch()) {
-+                R.string.hiding_notification_idle_title to getString(R.string.hiding_notification_watching)
-+            } else R.string.hiding_notification_stopped_title to getString(R.string.hiding_foreground_unavailable)
-+            rotating != null -> R.string.rotation_notification_title to
-+                getString(R.string.rotation_notification_text, rotating.packageName)
-+            RotationOverride.hasForceWork() -> R.string.rotation_notification_watching_title to
-+                getString(R.string.rotation_notification_watching)
-+            else -> R.string.force_dark_notification_title to getString(
-+                if (ForceDark.isApplied()) R.string.force_dark_notification_text else R.string.force_dark_notification_watching
-             )
+-            )
 -
 -        return builder.build()
-+        }
-+        return builder.setContentTitle(getString(title)).setContentText(text).build()
      }
  
 -    private fun broadcast(action: String, requestCode: Int): PendingIntent =
@@ -4192,11 +4231,22 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe
 -            Intent(this, HidingRestoreReceiver::class.java).setAction(action),
 -            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
 -        )
--
 +    private fun restoreIntent() = PendingIntent.getBroadcast(
 +        this, 0, Intent(this, HidingRestoreReceiver::class.java).setAction(Hiding.ACTION_RESTORE_HIDING),
 +        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
 +    )
++}
++
++internal enum class HidingWatchChannel(val id: String, val notificationId: Int, val nameRes: Int) {
++    HIDING("hiding", 1452, R.string.hiding_notification_channel),
++    IDLE("hiding_idle", 1456, R.string.hiding_idle_notification_channel);
+ 
++    companion object {
++        fun forTitle(title: Int, sdkInt: Int): HidingWatchChannel =
++            if (sdkInt >= Build.VERSION_CODES.O && title == R.string.hiding_notification_idle_title) {
++                IDLE
++            } else HIDING
++    }
  }
 diff --git a/manager/src/main/java/moe/shizuku/manager/service/WatchdogService.kt b/manager/src/main/java/moe/shizuku/manager/service/WatchdogService.kt
 index 0727aec92061f89d74112d047f01c28f98013492..9a8eb139c4cffe2272bf10db8ccb6d6bf204414b 100644
@@ -5708,19 +5758,20 @@ index 0000000000000000000000000000000000000000..3a3fd689a2f262ffe978b6f8b7d372b6
 +    <string name="hiding_reconnect_user_stop">Shizuku 已手动停止。请自行启动后重试退出。</string>
 +</resources>
 diff --git a/manager/src/main/res/values-zh-rCN/strings.xml b/manager/src/main/res/values-zh-rCN/strings.xml
-index 2f2ae97dc13b3ac75b10d604924fa03776498af1..fd4161927bc6820d1baebdc4c9e96bf45ed5e6eb 100644
+index 2f2ae97dc13b3ac75b10d604924fa03776498af1..8765cc6a335e44b43fd164f2484eaf0792ec6ba3 100644
 --- a/manager/src/main/res/values-zh-rCN/strings.xml
 +++ b/manager/src/main/res/values-zh-rCN/strings.xml
-@@ -455,7 +455,7 @@
+@@ -455,7 +455,8 @@
      <string name="home_hiding_active_note">打开已隐藏的应用时 Shizuku 可能会停止，因为隐藏可能会关闭调试连接。应用关闭后 Shizuku 会再次启动。</string>
      <string name="hiding_vpn_client_none">未选择：请选择 VPN 应用</string>
      <string name="hiding_notification_channel">隐藏</string>
 -    <string name="hiding_notification_title">设置已隐藏</string>
++    <string name="hiding_idle_notification_channel">隐藏（空闲监控）</string>
 +    <string name="hiding_notification_title">隐藏中</string>
      <string name="hiding_notification_text">点击还原设置。</string>
      <string name="hiding_notification_idle_title">隐藏已开启</string>
      <string name="hiding_notification_watching">正在监视名单中的应用。</string>
-@@ -463,9 +463,6 @@
+@@ -463,9 +464,6 @@
      <string name="rotation_notification_text">已为 %1$s 锁定。</string>
      <string name="rotation_notification_watching_title">旋转控制已开启</string>
      <string name="rotation_notification_watching">正在等待旋转列表中的应用启动。</string>
@@ -5764,19 +5815,20 @@ index 0000000000000000000000000000000000000000..e27c0f99329b64b23b89b03228080866
 +    <string name="hiding_reconnect_user_stop">Shizuku 已手動停止。請自行啟動後重試退出。</string>
 +</resources>
 diff --git a/manager/src/main/res/values-zh-rTW/strings.xml b/manager/src/main/res/values-zh-rTW/strings.xml
-index 3719c867f7b9d0c107b0a001df220d8dfeb930bf..22a83578316c7d8e23f23e05aaf15394f1208225 100644
+index 3719c867f7b9d0c107b0a001df220d8dfeb930bf..4d017560ddbc7c1dee877a243ee8be247ab3fad3 100644
 --- a/manager/src/main/res/values-zh-rTW/strings.xml
 +++ b/manager/src/main/res/values-zh-rTW/strings.xml
-@@ -472,7 +472,7 @@
+@@ -472,7 +472,8 @@
      <string name="home_hiding_active_note">Shizuku 可能會在隱藏應用程式開啟時停止，因為隱藏可能會關閉偵錯連線。Shizuku 將在應用程式關閉時再次啟動。</string>
      <string name="hiding_vpn_client_none">未選擇：選擇 VPN 應用程式</string>
      <string name="hiding_notification_channel">隱藏</string>
 -    <string name="hiding_notification_title">設定已隱藏</string>
++    <string name="hiding_idle_notification_channel">隱藏（閒置監控）</string>
 +    <string name="hiding_notification_title">隱藏中</string>
      <string name="hiding_notification_text">點選以還原設定。</string>
      <string name="hiding_notification_idle_title">隱藏已開啟</string>
      <string name="hiding_notification_watching">正在監視你列出的應用程式。</string>
-@@ -480,9 +480,6 @@
+@@ -480,9 +481,6 @@
      <string name="rotation_notification_text">已為 %1$s 鎖定。</string>
      <string name="rotation_notification_watching_title">旋轉控制已開啟</string>
      <string name="rotation_notification_watching">正在等待旋轉清單中的應用程式。</string>
@@ -5820,19 +5872,20 @@ index 0000000000000000000000000000000000000000..e2361bfba8037cd39817af87259502ff
 +    <string name="hiding_reconnect_user_stop">Shizuku was stopped manually. Start it yourself, then retry exit.</string>
 +</resources>
 diff --git a/manager/src/main/res/values/strings.xml b/manager/src/main/res/values/strings.xml
-index 1e3c1693d2dc082c240a0e3bfbd62c51accbc8b2..ba24d00528de8412a6a18536797dfe480448fa17 100644
+index 1e3c1693d2dc082c240a0e3bfbd62c51accbc8b2..5984d2084b54063b4f506219b2ce087ef8baceaf 100644
 --- a/manager/src/main/res/values/strings.xml
 +++ b/manager/src/main/res/values/strings.xml
-@@ -502,7 +502,7 @@
+@@ -502,7 +502,8 @@
      <string name="hiding_vpn_client_none">Not chosen: select the VPN app</string>
  
      <string name="hiding_notification_channel">Hiding</string>
 -    <string name="hiding_notification_title">Settings are hidden</string>
++    <string name="hiding_idle_notification_channel">Hiding (idle monitoring)</string>
 +    <string name="hiding_notification_title">Hiding</string>
      <string name="hiding_notification_text">Tap to restore them.</string>
  
      <string name="hiding_notification_idle_title">Hiding is on</string>
-@@ -513,10 +513,6 @@
+@@ -513,10 +514,6 @@
      <string name="rotation_notification_watching_title">Rotation control is on</string>
      <string name="rotation_notification_watching">Waiting for an app on the rotation list.</string>
  
@@ -6756,6 +6809,67 @@ index 0000000000000000000000000000000000000000..82bb8d92feda6caa5b0205d6190f4160
 +                allowed(key)
 +            }, logFailure = { stage, keys, reason -> logs += Triple(stage, keys, reason) })
 +    }
++}
+diff --git a/manager/src/test/java/moe/shizuku/manager/service/HidingWatchChannelTest.kt b/manager/src/test/java/moe/shizuku/manager/service/HidingWatchChannelTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..5cc272157f20da6215138d817e6a2062a52d659e
+--- /dev/null
++++ b/manager/src/test/java/moe/shizuku/manager/service/HidingWatchChannelTest.kt
+@@ -0,0 +1,55 @@
++package moe.shizuku.manager.service
++
++import android.os.Build
++import moe.shizuku.manager.R
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNotEquals
++import org.junit.Test
++
++class HidingWatchChannelTest {
++    @Test
++    fun `only plain idle monitoring uses the new channel`() {
++        val sdk = Build.VERSION_CODES.O
++        val idle = HidingWatchChannel.forTitle(R.string.hiding_notification_idle_title, sdk)
++        assertEquals("hiding_idle", idle.id)
++        assertEquals(R.string.hiding_idle_notification_channel, idle.nameRes)
++        for (title in nonIdleTitles) {
++            val channel = HidingWatchChannel.forTitle(title, sdk)
++            assertEquals("hiding", channel.id)
++            assertEquals(1452, channel.notificationId)
++            assertNotEquals(idle.notificationId, channel.notificationId)
++        }
++    }
++
++    @Test
++    fun `state changes within the old channel keep the foreground notification ID`() {
++        val titles = listOf(
++            R.string.hiding_notification_idle_title,
++            R.string.hiding_notification_title,
++            R.string.hiding_exit_failed_title,
++            R.string.hiding_notification_stopped_title,
++            R.string.hiding_notification_idle_title
++        )
++        assertEquals(listOf(1456, 1452, 1452, 1452, 1456), titles.map {
++            HidingWatchChannel.forTitle(it, Build.VERSION_CODES.O).notificationId
++        })
++    }
++
++    @Test
++    fun `Android 7 keeps one notification identity across all states`() {
++        for (sdk in Build.VERSION_CODES.N..Build.VERSION_CODES.N_MR1) {
++            for (title in nonIdleTitles + R.string.hiding_notification_idle_title) {
++                assertEquals(1452, HidingWatchChannel.forTitle(title, sdk).notificationId)
++            }
++        }
++    }
++
++    private val nonIdleTitles = listOf(
++        R.string.hiding_notification_title,
++        R.string.hiding_exit_failed_title,
++        R.string.hiding_notification_stopped_title,
++        R.string.rotation_notification_title,
++        R.string.rotation_notification_watching_title,
++        R.string.force_dark_notification_title
++    )
 +}
 diff --git a/manager/src/test/python/test_hiding_debug_value_icu.py b/manager/src/test/python/test_hiding_debug_value_icu.py
 new file mode 100644
