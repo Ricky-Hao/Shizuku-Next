@@ -1,6 +1,6 @@
 # 隐藏会话与延迟退出
 
-`14.0.43-next.5` 支持六类规则，包括开发者选项总开关、USB 调试、无线调试、无障碍、私人 DNS 和 VPN。Shizuku 的受控打开入口先检查权限和读回是否可用，在写入前保存原值并在启动前确认所选规则。写入或确认失败时取消启动，尽力撤销本次改动。恢复无法确认时保留记录供重试。系统桌面的直接打开在事后观测，启用“重新启动应用”时，跳板执行同样的启动前确认。
+隐藏会话支持六类规则，包括开发者选项总开关、USB 调试、无线调试、无障碍、私人 DNS 和 VPN。Shizuku 的受控打开入口先检查权限和读回是否可用，在写入前保存原值并在启动前确认所选规则。写入或确认失败时取消启动，尽力撤销本次改动。恢复无法确认时保留记录供重试。系统桌面的直接打开在事后观测，启用“重新启动应用”时，跳板执行同样的启动前确认。
 
 Android 17（API 37）起，普通 `Settings.Global` 读取可能返回伪零。应用以自己的 UID 和已有 `DUMP` 权限运行短时 `/system/bin/dumpsys -t 2 settings`。AOSP 允许应用域执行该系统二进制并查找 `settings` 服务。`SettingsService` 检查调用方的 `DUMP` 权限，`SettingsProvider` 在锁内输出全局设置的真实值。[公开读取的遮蔽逻辑](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/core/java/android/provider/Settings.java#3846) · [SettingsService](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/packages/SettingsProvider/src/com/android/providers/settings/SettingsService.java#57) · [SettingsProvider](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/packages/SettingsProvider/src/com/android/providers/settings/SettingsProvider.java#974) · [应用域执行规则](https://android.googlesource.com/platform/system/sepolicy/+/refs/heads/android17-release/private/app.te#333) · [服务类型](https://android.googlesource.com/platform/system/sepolicy/+/refs/heads/android17-release/public/service.te#235) · [服务查找规则](https://android.googlesource.com/platform/system/sepolicy/+/refs/heads/android17-release/private/untrusted_app_all.te#94)
 
@@ -10,7 +10,9 @@ Android 17（API 37）起，普通 `Settings.Global` 读取可能返回伪零。
 
 到期退出和通知、设置页里的“结束隐藏会话”共用串行流程。手动操作立即开始，不等待退出延时。流程取得可用的 Shizuku Binder 后，按当前 Android 用户强行停止会话成员，确认所有成员处于停止状态，再恢复原始设置。停用规则、服务丢失及重启都会保留恢复记录。恢复 VPN 时使用已记录的客户端，确认它重新连接后才清除记录。
 
-手动结束只影响当次会话。成功后继续监控已配置的规则，下次打开符合规则的应用会再次启动隐藏或按配置重新启动应用。强停前的旧前台事件不触发重入，新的前台事件无需等待。升级后忽略旧的隐藏暂停标记，备份仍排除该标记；旧原值、未完成的会话和失败记录仍按原有入口恢复。仅正常会话显示“隐藏中”。若只有恢复记录、无法观测前台或退出失败，通知显示对应原因，并保留恢复或重试操作。
+自 `14.0.43-next.6` 起，手动结束只影响当次会话。成功后继续监控已配置的规则，下次打开符合规则的应用会再次启动隐藏或按配置重新启动应用。强停前的旧前台事件不触发重入，新的前台事件无需等待。旧暂停机制和“恢复隐藏”入口已移除；升级后忽略旧暂停标记，备份仍排除该标记。旧原值、未完成的会话和失败记录仍按原有入口恢复。
+
+只有正常活动会话使用[版本说明所列的简明通知文案](../../README.md#版本说明)。若只有恢复记录、无法观测前台或退出失败，通知显示对应状态，并保留恢复或重试操作。
 
 断线退出最多等待 15 秒取得可用 Binder。重连使用当前运行或配置的启动方式，仅临时开启既有已授权 ADB 连接所需的开关，已有 Root 授权时无需开启调试。“无 Wi-Fi 启动”（`WIRELESS_NO_NETWORK`）先开启 USB 调试唤起 adbd，优先使用已有经典 TCP 端口，即使上次使用 TLS。经典连接不可用且尚未发出启动命令时，再尝试无线调试及现有 TLS 连接。每个临时开关在写入前单独保存回滚值，开发者选项总开关保持原状态。重连沿用已有端口配置、本机服务发现和授权密钥。启动命令发出后继续等待可用 Binder。15 秒到期仍会执行回滚，随后在命令发出的 30 秒内避免重复启动。
 

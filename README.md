@@ -48,7 +48,19 @@ python3 tools/verify-abi.py ../shizuku-next-app/manager/build/outputs/apk/debug/
 
 首次从上游或 debug 版迁移时，先备份需要保留的配置，再比对两个 APK 的签名证书。若证书不同，Android 会拒绝覆盖安装。需卸载旧包并安装维护版，旧应用数据会随卸载清除，安装后重新授予所需权限。以后用同一个签名证书和包名 `moe.shizuku.privileged.api`，并使用不低于已安装版本的 `versionCode` 覆盖安装。保管长期密钥和首次正式签名时的公开指纹。
 
-当前版本为 `14.0.43-next.5`，`versionCode` 为 2216（`.4` 为 2215，`.3` 为 2214）。本版修复无障碍恢复和失败回滚的读回确认：按组件集合核对服务列表，在同一个 3 秒窗口内确认已保存的无障碍设置。release 文件名为 `shizuku-v14.0.43-next.5-release.apk`，仅包含 `arm64-v8a` 原生库。打包追溯使用 artifact 的补丁提交 SHA。下次发布时，在补丁中提高 `versionCode` 并同已发版本核对。退出失败处理和设备验收范围见[隐藏会话补丁说明](patches/hiding-restore-delay/README.md)。
+## 版本说明
+
+本补丁集版本为 `14.0.43-next.6`，`versionCode` 为 2217（`.5` 为 2216，`.4` 为 2215，`.3` 为 2214）。release 文件名为 `shizuku-v14.0.43-next.6-release.apk`，仅包含 `arm64-v8a` 原生库。打包追溯使用 artifact 的补丁提交 SHA。下次发布时，在补丁中提高 `versionCode` 并同已发版本核对。
+
+`.6` 的正常活动会话通知（简体中文）：
+
+- 标题：隐藏中
+- 正文：关闭相关应用，恢复原设置。
+- 按钮：结束隐藏会话
+
+英文和繁体中文使用对应的简短文案。手动结束只影响当次会话，成功后继续监控。旧的暂停机制和“恢复隐藏”入口已移除，升级后忽略旧暂停标记。旧恢复记录和失败重试入口保留，详见[隐藏会话补丁说明](patches/hiding-restore-delay/README.md)。
+
+`.5` 修复无障碍恢复和失败回滚的读回确认：按组件集合核对服务列表，在同一个 3 秒窗口内确认已保存的无障碍设置。
 
 `.4` 修复断线退出时误拒已保存的 ADB 身份，保留 Android 17 本地设置读回与 ICU 修复。
 
