@@ -1,6 +1,6 @@
 # 隐藏会话与延迟退出
 
-`14.0.43-next.4` 支持六类规则，包括开发者选项总开关、USB 调试、无线调试、无障碍、私人 DNS 和 VPN。Shizuku 的受控打开入口先检查权限和读回是否可用，在写入前保存原值并在启动前确认所选规则。写入或确认失败时取消启动，尽力撤销本次改动。恢复无法确认时保留记录供重试。系统桌面的直接打开在事后观测，启用“重新启动应用”时，跳板执行同样的启动前确认。
+`14.0.43-next.5` 支持六类规则，包括开发者选项总开关、USB 调试、无线调试、无障碍、私人 DNS 和 VPN。Shizuku 的受控打开入口先检查权限和读回是否可用，在写入前保存原值并在启动前确认所选规则。写入或确认失败时取消启动，尽力撤销本次改动。恢复无法确认时保留记录供重试。系统桌面的直接打开在事后观测，启用“重新启动应用”时，跳板执行同样的启动前确认。
 
 Android 17（API 37）起，普通 `Settings.Global` 读取可能返回伪零。应用以自己的 UID 和已有 `DUMP` 权限运行短时 `/system/bin/dumpsys -t 2 settings`。AOSP 允许应用域执行该系统二进制并查找 `settings` 服务。`SettingsService` 检查调用方的 `DUMP` 权限，`SettingsProvider` 在锁内输出全局设置的真实值。[公开读取的遮蔽逻辑](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/core/java/android/provider/Settings.java#3846) · [SettingsService](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/packages/SettingsProvider/src/com/android/providers/settings/SettingsService.java#57) · [SettingsProvider](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/packages/SettingsProvider/src/com/android/providers/settings/SettingsProvider.java#974) · [应用域执行规则](https://android.googlesource.com/platform/system/sepolicy/+/refs/heads/android17-release/private/app.te#333) · [服务类型](https://android.googlesource.com/platform/system/sepolicy/+/refs/heads/android17-release/public/service.te#235) · [服务查找规则](https://android.googlesource.com/platform/system/sepolicy/+/refs/heads/android17-release/private/untrusted_app_all.te#94)
 
@@ -16,7 +16,7 @@ Android 17（API 37）起，普通 `Settings.Global` 读取可能返回伪零。
 
 当前网络无法提供既有连接、用户已手动停止 Shizuku、强行停止或读回失败时，保留恢复记录，尝试撤回全部临时调试改动并提供手动重试。自动退出失败后暂停重试。退出仍需要可用 Binder 来强行停止会话成员或恢复 VPN。Android 17 无无线网络时，自动重连需要已授权且可用的经典 TCP 连接，无现成授权路线时需要手动连接。调试开关随恢复或临时回滚导致 Binder 断开后，应用仍可在本地确认设置。VPN 需要能确认当前用户的 VPN 客户端及其连接状态。
 
-无障碍恢复与失败回滚按 [AOSP Android 17 的组件集合语义](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/accessibility/java/com/android/server/accessibility/AccessibilityManagerService.java#3246)比较持久设置中的服务列表，接受顺序、全写与简写的差异。已确认的 `null`、空串和冒号间的空字段不表示任何组件；读取失败、畸形的非空字段以及服务缺项或多项均不能确认。快照保持原样，必要时按原顺序写回原始值，只写已保存的键。
+`.5` 在无障碍恢复与失败回滚时按 [AOSP Android 17 的组件集合语义](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/accessibility/java/com/android/server/accessibility/AccessibilityManagerService.java#3246)比较持久设置中的服务列表，接受顺序、全写与简写的差异。已确认的 `null`、空串和冒号间的空字段不表示任何组件；读取失败、畸形的非空字段以及服务缺项或多项均不能确认。快照保持原样，必要时按原顺序写回原始值，只写已保存的键。
 
 无障碍读回首轮相符即可通过，否则在同一个 3 秒窗口内只复读已保存的无障碍键，不重复写入。若也保存了总开关，必须在同一轮确认它已恢复。读回仍不符或写入失败时保留会话和原值。未确认日志复用原有恢复日志，只报告原因和数量，不记录设置值、组件名或包名。`HidingSettingsRestoreTest` 使用中性合成值覆盖等价比较、失败诊断、单键旧记录、延迟收敛和共享截止时间。
 
