@@ -623,10 +623,10 @@ index 409a6188d9fef6d8f5a6c5039302f4dbc2fcc864..071469c8f60b772005e376139660158d
              if (e is AdbPairingRequiredException) throw e
              if (e is SSLException || e.isCertificateUnknown()) {
 diff --git a/manager/src/main/java/moe/shizuku/manager/manage/Hiding.kt b/manager/src/main/java/moe/shizuku/manager/manage/Hiding.kt
-index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f700878397b45376c 100644
+index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..cac811daa8f43953442935f2579bf2a192cb8a16 100644
 --- a/manager/src/main/java/moe/shizuku/manager/manage/Hiding.kt
 +++ b/manager/src/main/java/moe/shizuku/manager/manage/Hiding.kt
-@@ -1,980 +1,888 @@
+@@ -1,980 +1,901 @@
  package moe.shizuku.manager.manage
  
  import android.app.ActivityManager
@@ -829,7 +829,6 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 -
 +    private const val ORIGINALS = "hiding_originals_"
 +    private const val APPS = "hiding_apps_"
-+    private const val PAUSED = "hiding_paused"
 +    private const val DISABLED = "hiding_disabled_signals"
 +    private const val RESTART_ON_OPEN = "hiding_restart_on_open"
 +    private const val EXIT_DELAY = "hiding_exit_delay"
@@ -854,8 +853,8 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 +
 +    val exitDelayRange = 1..3600
      const val ACTION_RESTORE_HIDING = "moe.shizuku.manager.action.RESTORE_HIDING"
-     const val ACTION_RESUME_HIDING = "moe.shizuku.manager.action.RESUME_HIDING"
- 
+-    const val ACTION_RESUME_HIDING = "moe.shizuku.manager.action.RESUME_HIDING"
+-
 -    private fun originalsPref(signal: Signal) = "$PREF_PREFIX_ORIGINALS${signal.name}"
 -
 -    private fun appsPref(signal: Signal) = "$PREF_PREFIX_APPS${signal.name}"
@@ -892,32 +891,6 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 -        "secure" -> Settings.Secure.getString(this, name)
 -        else -> null
 -    }
-+    private val PACKAGE_NAME = Regex("""[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+""")
-+    private val FOREGROUND = Regex("""\bu(\d+)\s+([A-Za-z0-9_.]+)/""")
-+    private val app get() = ShizukuApplication.application
-+    private val prefs get() = ShizukuSettings.getPreferences()
-+    private val userId get() = UserHandleCompat.myUserId()
-+    private val sessionLock = Mutex()
-+
-+    // The existing start, watchdog and retry paths share this lock when they can change transport.
-+    internal val transportLock = Mutex()
-+    @Volatile private var changingSettings = false
-+    private val exitDelay = HidingExitDelay()
-+    private val managerStops = ManagerStops()
-+    private val openings = mutableMapOf<String, Long>()
-+    @Volatile private var trampoline: Pair<String, Long>? = null
-+    private var restartedFor: String? = null
-+    private val observedRules = mutableMapOf<String, List<Signal>>()
-+    private val keys = Signal.entries.flatMap { it.keys }
-+    private val settingsReader = HidingSettingsReader(
-+        readProvider = { key ->
-+            if (key.namespace == "global") Settings.Global.getString(app.contentResolver, key.name)
-+            else Settings.Secure.getString(app.contentResolver, key.name)
-+        },
-+        readDebugSnapshot = if (Build.VERSION.SDK_INT >= 37) {
-+            { readLocalHidingDebugSettings() }
-+        } else null
-+    )
  
 -    /**
 -     * Whether the shell can still be asked anything.
@@ -949,6 +922,33 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 -        Signal.VPN -> vpnTakenDown()
 -        else -> signal.keys.all { key ->
 -            if (isRedacted(key)) key.id in hiddenKeys() else readKey(key) == key.hidden
++    private val PACKAGE_NAME = Regex("""[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+""")
++    private val FOREGROUND = Regex("""\bu(\d+)\s+([A-Za-z0-9_.]+)/""")
++    private val app get() = ShizukuApplication.application
++    private val prefs get() = ShizukuSettings.getPreferences()
++    private val userId get() = UserHandleCompat.myUserId()
++    private val sessionLock = Mutex()
++
++    // The existing start, watchdog and retry paths share this lock when they can change transport.
++    internal val transportLock = Mutex()
++    @Volatile private var changingSettings = false
++    private val exitDelay = HidingExitDelay()
++    private val managerStops = ManagerStops()
++    private val openings = mutableMapOf<String, Long>()
++    @Volatile private var trampoline: Pair<String, Long>? = null
++    private var restartedFor: String? = null
++    private val observedRules = mutableMapOf<String, List<Signal>>()
++    private val keys = Signal.entries.flatMap { it.keys }
++    private val settingsReader = HidingSettingsReader(
++        readProvider = { key ->
++            if (key.namespace == "global") Settings.Global.getString(app.contentResolver, key.name)
++            else Settings.Secure.getString(app.contentResolver, key.name)
++        },
++        readDebugSnapshot = if (Build.VERSION.SDK_INT >= 37) {
++            { readLocalHidingDebugSettings() }
++        } else null
++    )
++
 +    private class Failure(val text: String) : Exception(text)
 +
 +    private fun message(@StringRes id: Int, vararg arguments: Any) = app.getString(id, *arguments)
@@ -957,7 +957,7 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 +
 +    private fun persist(edit: SharedPreferences.Editor) {
 +        fun isRecord(key: String) = key.startsWith("hiding_session_") || key.startsWith(ORIGINALS) ||
-+            key == SESSION_SINCE || key == LEGACY_KEYS || key == VPN_CLIENT || key == PAUSED
++            key == SESSION_SINCE || key == LEGACY_KEYS || key == VPN_CLIENT
 +
 +        val before = prefs.all.filterKeys(::isRecord)
 +        if (edit.commit()) return
@@ -1001,8 +1001,6 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 +    fun appsFor(signal: Signal): Set<String> = strings(APPS + signal.name)
 +    fun hasAnyApp() = Signal.entries.any { appsFor(it).isNotEmpty() }
 +    fun hasWorkToDo() = Signal.entries.any { isSignalEnabled(it) && appsFor(it).isNotEmpty() }
-+    fun isActive() = hasWorkToDo() && !isPaused()
-+    fun isPaused() = prefs.getBoolean(PAUSED, false)
 +    fun isSignalEnabled(signal: Signal) = signal.name !in strings(DISABLED)
 +    fun isRestartOnOpenEnabled() = prefs.getBoolean(RESTART_ON_OPEN, false)
 +    fun exitDelaySeconds() = prefs.getInt(EXIT_DELAY, DEFAULT_DELAY_SECONDS)
@@ -1032,7 +1030,7 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 +    fun setOnList(signal: Signal, packageName: String, listed: Boolean): Boolean {
 +        val apps = appsFor(signal)
 +        prefs.edit().putStringSet(APPS + signal.name, if (listed) apps + packageName else apps - packageName)
-+            .putBoolean(PAUSED, false).apply()
++            .apply()
 +        return (packageName in appsFor(signal)) == listed
      }
  
@@ -1105,7 +1103,7 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 -     * default and nothing has to be migrated: only somebody who turns a mode off has a record.
 -     */
 -    fun isSignalEnabled(signal: Signal): Boolean = signal.name !in disabledSignals()
-+    fun hasLaunchRules(packageName: String): Boolean = !isPaused() && rules(packageName).isNotEmpty()
++    fun hasLaunchRules(packageName: String): Boolean = rules(packageName).isNotEmpty()
  
 -    fun setSignalEnabled(signal: Signal, enabled: Boolean) {
 -        val disabled = disabledSignals().toMutableSet()
@@ -1155,37 +1153,44 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 -     */
 -    fun isRestartOnOpenEnabled(): Boolean =
 -        ShizukuSettings.getPreferences().getBoolean(PREF_RESTART_ON_OPEN, false)
-+    internal fun holdsSettings(): Boolean = ShizukuSettings.getPreferences() != null && (
-+        changingSettings || trampoline != null || prefs.contains(PENDING_PACKAGE) || prefs.getBoolean(EXITING, false) ||
-+            strings(ATTEMPT).isNotEmpty() || strings(TEMPORARY).isNotEmpty() ||
-+            members().isNotEmpty() || Signal.entries.any(::hasRecord)
-+        )
++    private fun hasPendingEntry() = prefs.contains(PENDING_PACKAGE) || strings(ATTEMPT).isNotEmpty()
++    private fun hasInterruptedExit() = prefs.getBoolean(EXITING, false) || strings(TEMPORARY).isNotEmpty()
  
 -    fun setRestartOnOpen(enabled: Boolean) {
 -        ShizukuSettings.getPreferences().edit().putBoolean(PREF_RESTART_ON_OPEN, enabled).apply()
-+    fun failure(): String? = prefs.getString(FAILURE, null)
-+    fun hasSessionMembers() = members().isNotEmpty() || prefs.contains(PENDING_PACKAGE)
-+
-+    private fun unknownLegacyKeys(): List<SettingKey> = Signal.entries.flatMap { signal ->
-+        val recorded = originals(signal)
-+        signal.keys.filter { it.id in strings(LEGACY_KEYS) && it.id !in recorded }
-     }
+-    }
++    internal fun holdsSettings(): Boolean = ShizukuSettings.getPreferences() != null && (
++        changingSettings || trampoline != null || hasPendingEntry() || hasInterruptedExit() ||
++            hasSessionMembers() || Signal.entries.any(::hasRecord)
++        )
  
 -    // ---- the rule ----------------------------------------------------------------
++    internal fun needsRecoveryBeforeEntry() = failure() != null || hasPendingEntry() || hasInterruptedExit() ||
++        if (hasSessionMembers()) unknownLegacyKeys().isNotEmpty() else Signal.entries.any(::hasRecord)
++
++    fun failure(): String? = prefs.getString(FAILURE, null)
++    fun hasSessionMembers() = members().isNotEmpty()
++
++    private fun unknownLegacyKeys(): List<SettingKey> {
++        val legacy = strings(LEGACY_KEYS)
++        if (legacy.isEmpty()) return emptyList()
++        return Signal.entries.flatMap { signal ->
++            val recorded = originals(signal)
++            signal.keys.filter { it.id in legacy && it.id !in recorded }
++        }
++    }
++
 +    fun legacyRecoveryLabels(): String? = unknownLegacyKeys().takeIf { it.isNotEmpty() }?.let(::labels)
- 
--    /**
--     * Whether the platform will say which app is in front.
--     *
--     * The grant is an AppOp, so it cannot be asked for with a dialog and is not something the
--     * app can give itself: it comes from the usage-access page in Settings, or from Shizuku once.
--     */
++
 +    /** The user has set the switches with missing legacy originals in Android Settings. */
 +    suspend fun acknowledgeLegacyRecovery(): String? = withContext(Dispatchers.IO) {
 +        sessionLock.withLock {
-+            val remaining = strings(LEGACY_KEYS) - unknownLegacyKeys().map { it.id }.toSet()
-+            val edit = prefs.edit().putStringSet(LEGACY_KEYS, remaining).remove(FAILURE)
-+                .putBoolean(PAUSED, true)
++            val unknown = unknownLegacyKeys()
++            if (unknown.isEmpty()) return@withLock null
++            val remaining = strings(LEGACY_KEYS) - unknown.map { it.id }.toSet()
++            val edit = prefs.edit().putStringSet(LEGACY_KEYS, remaining)
++            // Confirming legacy switches does not resolve a failure in a journalled session.
++            if (!hasSessionMembers() && !hasPendingEntry() && !hasInterruptedExit()) edit.remove(FAILURE)
 +            try {
 +                persist(edit)
 +                null
@@ -1194,7 +1199,13 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 +            }
 +        }
 +    }
-+
+ 
+-    /**
+-     * Whether the platform will say which app is in front.
+-     *
+-     * The grant is an AppOp, so it cannot be asked for with a dialog and is not something the
+-     * app can give itself: it comes from the usage-access page in Settings, or from Shizuku once.
+-     */
 +    fun shellAvailable() = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
 +    internal fun shellUsable() = shellAvailable() && runShellCommand("echo hiding_ready") == "hiding_ready"
 +    fun canWatch() = hasUsageAccess() || shellAvailable()
@@ -1327,9 +1338,7 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 -    private var settledUntil = 0L
 -    private var settledTop: TopActivity? = null
 -    private var cachedForeground: String? = null
-+    private suspend fun readSettings(keys: List<SettingKey>, stage: String): Map<SettingKey, String?> =
-+        settingsReader.read(keys) { failed, reason -> logSettingsFailure(stage, failed, reason) }
- 
+-
 -    /**
 -     * When the app the last foreground read named was resumed, or null when that read was live
 -     * and has no event behind it (the shell's answer, or nothing in front).
@@ -1338,7 +1347,9 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 -    private var foregroundResumedAt: Long? = null
 -
 -    private const val EVENT_SETTLE_MILLIS = 5_000L
--
++    private suspend fun readSettings(keys: List<SettingKey>, stage: String): Map<SettingKey, String?> =
++        settingsReader.read(keys) { failed, reason -> logSettingsFailure(stage, failed, reason) }
+ 
 -    private fun foregroundFromUsage(): String? {
 -        val manager = ShizukuApplication.application
 -            .getSystemService(UsageStatsManager::class.java) ?: return cachedForeground
@@ -1496,11 +1507,8 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 -                return@forEach
 +    private suspend fun enter(packageName: String, signals: List<Signal>, launch: (suspend () -> Unit)?): String? {
 +        if (!PACKAGE_NAME.matches(packageName) || packageName == app.packageName ||
-+            signals.isEmpty() || isPaused()) return message(R.string.hiding_open_cancelled)
-+        if (failure() != null || prefs.contains(PENDING_PACKAGE) || strings(ATTEMPT).isNotEmpty() ||
-+            (members().isEmpty() && Signal.entries.any(::hasRecord))) {
-+            return message(R.string.hiding_recovery_required)
-+        }
++            signals.isEmpty()) return message(R.string.hiding_open_cancelled)
++        if (needsRecoveryBeforeEntry()) return message(R.string.hiding_recovery_required)
 +        if (!canWatch()) {
 +            logSettingsFailure("preflight_permissions", signals.flatMap { it.keys }, "foreground_unavailable")
 +            return message(R.string.hiding_foreground_unavailable)
@@ -1868,12 +1876,8 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 +        exitLocked(manual = true)
 +    }
 +
-+    suspend fun resume(): Unit = sessionLock.withLock {
-+        if (!holdsSettings()) persist(prefs.edit().putBoolean(PAUSED, false).remove(FAILURE))
-+    }
-+
 +    private suspend fun exitLocked(manual: Boolean) {
-+        if (!holdsSettings()) return
++        if (!holdsSettings() && failure() == null) return
 +        if (!transportLock.tryLock()) {
 +            reportFailure(message(R.string.hiding_start_busy))
 +            return
@@ -1894,7 +1898,8 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 +                    val attempt = decodeHidingValues(strings(ATTEMPT))
 +                    // The Binder is needed for stopping members and restoring VPN. Saved
 +                    // settings and temporary transports can be recovered locally.
-+                    if (hasSessionMembers() || prefs.contains(VPN_CLIENT) || VPN_CLIENT in attempt) {
++                    if (hasSessionMembers() || prefs.contains(PENDING_PACKAGE) ||
++                        prefs.contains(VPN_CLIENT) || VPN_CLIENT in attempt) {
 +                        HidingReconnect.connect(::enableTemporaryTransport)
 +                        resolvePendingLaunch()
 +                    }
@@ -1921,14 +1926,15 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 +                    val temporary = decodeHidingValues(strings(TEMPORARY))
 +                    val saved = Signal.entries.flatMap { originals(it).entries }.associate { it.toPair() }.toMutableMap()
 +                    prefs.getString(VPN_CLIENT, null)?.let { saved[VPN_CLIENT] = it }
-+                    restoreValues(temporary + attempt + saved)
++                    val values = temporary + attempt + saved
++                    if (values.isNotEmpty()) restoreValues(values)
 +                    val edit = prefs.edit().remove(MEMBERS).remove(CONFIRMED).remove(SESSION_SINCE)
 +                        .remove(ATTEMPT).remove(PENDING_PACKAGE).remove(PENDING_SINCE).remove(PENDING_KEYS)
 +                        .remove(VPN_CLIENT).remove(LEGACY_KEYS).remove(TEMPORARY).remove(FAILURE).remove(EXITING)
 +                    Signal.entries.forEach { edit.remove(ORIGINALS + it.name) }
-+                    if (manual) edit.putBoolean(PAUSED, true)
 +                    persist(edit)
 +                    observedRules.clear()
++                    restartedFor = null
 +                },
 +                resetTransport = ::resetTransport,
 +                onTimeout = { fail(R.string.hiding_reconnect_timeout) },
@@ -1985,9 +1991,9 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 +            }
 +            return@withLock top
 +        }
-+        if (failure() == null && (prefs.contains(PENDING_PACKAGE) || strings(ATTEMPT).isNotEmpty())) {
++        if (failure() == null && hasPendingEntry()) {
 +            resolvePendingLaunch()
-+            if (prefs.contains(PENDING_PACKAGE) || strings(ATTEMPT).isNotEmpty()) {
++            if (hasPendingEntry()) {
 +                reportFailure(message(R.string.hiding_recovery_required))
 +            }
 +        }
@@ -2004,11 +2010,11 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 +            } }
 +        if (trampoline?.let { now - it.second >= OPENING_MS } == true) trampoline = null
 +
-+        if (isActive() && openings.isEmpty() && trampoline == null && !AdbStartRun.startInProgress()) {
++        if (hasWorkToDo() && openings.isEmpty() && trampoline == null && !AdbStartRun.startInProgress()) {
 +            for (pkg in active) {
 +                val signals = rules(pkg)
 +                if (pkg == app.packageName || signals.isEmpty() || observedRules[pkg] == signals) continue
-+                if (members().isEmpty() && Signal.entries.any(::hasRecord)) break
++                if (needsRecoveryBeforeEntry()) break
 +                if (pkg == top && pkg !in members() && restartedFor != pkg && isRestartOnOpenEnabled() &&
 +                    shellAvailable() && restartForLaunch(pkg)) return@withLock top
 +                observedRules[pkg] = signals
@@ -2241,9 +2247,11 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 +        settledUntil = maxOf(since, settleBefore)
 +        settledActivities = settled
 +        return Foreground(active.values.filter { top ->
-+            val tracked = top.packageName in members() || rules(top.packageName).isNotEmpty()
-+            !tracked || (PackageTools.isStoppedForCurrentUser(app, top.packageName) != true &&
-+                openedAgainSinceClose(top.packageName, lastUserClose(top.packageName), top.resumedAt))
++            val pkg = top.packageName
++            val tracked = pkg in members() || rules(pkg).isNotEmpty()
++            !tracked || (managerStops.acceptsResume(pkg, top.resumedAt, now) &&
++                PackageTools.isStoppedForCurrentUser(app, pkg) != true &&
++                openedAgainSinceClose(pkg, lastUserClose(pkg), top.resumedAt))
 +        })
 +    }
 +
@@ -2337,6 +2345,14 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
 -         * leaves exactly one exit record behind, so any other exit near it - the user closing the
 -         * reopened app a moment later - is still the user's.
 -         */
++        // Usage events may still name a pre-stop activity even if the stopped flag can no
++        // longer confirm the stop. A later resume counts immediately, without a grace period.
++        @Synchronized
++        fun acceptsResume(packageName: String, resumedAt: Long, now: Long): Boolean {
++            val stoppedAt = stops[packageName]?.lastOrNull() ?: return true
++            return stoppedAt > now || resumedAt > stoppedAt
++        }
++
          @Synchronized
          fun userExits(packageName: String, exits: List<Long>): List<Long> {
              val unmatched = exits.toMutableList()
@@ -2366,7 +2382,7 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f70087839
          @Synchronized
          fun forget(packageName: String, at: Long) {
              stops[packageName]?.remove(at)
-@@ -983,401 +891,4 @@ object Hiding {
+@@ -983,401 +904,4 @@ object Hiding {
          @Synchronized
          fun clear() = stops.clear()
      }
@@ -3387,10 +3403,10 @@ index 431039560ce6c95960321706f23d5ff73ea0202d..9887904727c2cbeee806532c91aa75d5
          const val TAG = "BootCompleteReceiver"
      }
 diff --git a/manager/src/main/java/moe/shizuku/manager/receiver/HidingRestoreReceiver.kt b/manager/src/main/java/moe/shizuku/manager/receiver/HidingRestoreReceiver.kt
-index 92169786e63874c47aaa7fcc6fd04f353421c68d..c8a243916e6f7ea3c0048992c0fe980b69767c85 100644
+index 92169786e63874c47aaa7fcc6fd04f353421c68d..166d7bb65c409969d034b16be06c018039c756ed 100644
 --- a/manager/src/main/java/moe/shizuku/manager/receiver/HidingRestoreReceiver.kt
 +++ b/manager/src/main/java/moe/shizuku/manager/receiver/HidingRestoreReceiver.kt
-@@ -3,53 +3,15 @@ package moe.shizuku.manager.receiver
+@@ -3,53 +3,14 @@ package moe.shizuku.manager.receiver
  import android.content.BroadcastReceiver
  import android.content.Context
  import android.content.Intent
@@ -3441,9 +3457,8 @@ index 92169786e63874c47aaa7fcc6fd04f353421c68d..c8a243916e6f7ea3c0048992c0fe980b
 -            } finally {
 -                pending.finish()
 -            }
-+        when (val action = intent.action) {
-+            Hiding.ACTION_RESTORE_HIDING, Hiding.ACTION_RESUME_HIDING ->
-+                HidingWatchService.request(context, action)
++        if (intent.action == Hiding.ACTION_RESTORE_HIDING) {
++            HidingWatchService.request(context, Hiding.ACTION_RESTORE_HIDING)
          }
      }
  }
@@ -3566,7 +3581,7 @@ index 676e7b874c276c4686eae97dde994b1dccd8a641..da309df9c17a19544732c785f77e0bfc
 \ No newline at end of file
 +}
 diff --git a/manager/src/main/java/moe/shizuku/manager/service/HidingWatchService.kt b/manager/src/main/java/moe/shizuku/manager/service/HidingWatchService.kt
-index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..5aace3775838771c2fb09dca29e249ebfd10e0d3 100644
+index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..b124f5ac1063c7566cb8c69a3eb32fbe00e6ceef 100644
 --- a/manager/src/main/java/moe/shizuku/manager/service/HidingWatchService.kt
 +++ b/manager/src/main/java/moe/shizuku/manager/service/HidingWatchService.kt
 @@ -9,10 +9,9 @@ import android.content.Intent
@@ -3683,7 +3698,7 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..5aace3775838771c2fb09dca29e249eb
 -         */
 -        fun isArmed(): Boolean =
 -            Hiding.hasWorkToDo() || ForceDark.hasWorkToDo() || RotationOverride.hasForceWork()
-+        fun isArmed(): Boolean = holding() || Hiding.hasWorkToDo() ||
++        fun isArmed(): Boolean = holding() || Hiding.failure() != null || Hiding.hasWorkToDo() ||
 +            ForceDark.hasWorkToDo() || RotationOverride.hasForceWork()
  
 -        /**
@@ -3697,7 +3712,7 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..5aace3775838771c2fb09dca29e249eb
          fun startIfArmed(context: Context, reason: String) {
              if (!context.isUserUnlockedCompat() || !isArmed()) return
              val app = context.applicationContext
-@@ -135,411 +73,137 @@ class HidingWatchService : Service() {
+@@ -135,411 +73,129 @@ class HidingWatchService : Service() {
              runCatching { context.stopService(Intent(context, HidingWatchService::class.java)) }
          }
  
@@ -3823,15 +3838,9 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..5aace3775838771c2fb09dca29e249eb
 -     */
 -    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 +    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-+        when (intent?.action) {
-+            Hiding.ACTION_RESTORE_HIDING -> if (manualExit?.isActive != true) {
-+                manualExit = scope.launch {
-+                    Hiding.exitNow()
-+                    notifyState()
-+                }
-+            }
-+            Hiding.ACTION_RESUME_HIDING -> scope.launch {
-+                Hiding.resume()
++        if (intent?.action == Hiding.ACTION_RESTORE_HIDING && manualExit?.isActive != true) {
++            manualExit = scope.launch {
++                Hiding.exitNow()
 +                notifyState()
 +            }
 +        }
@@ -3994,8 +4003,10 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..5aace3775838771c2fb09dca29e249eb
 -        if (state == lastLoggedState) return
 -        lastLoggedState = state
 -        Diag.info(TAG, "hiding for ${hidingFor ?: "nothing"} | $state")
--    }
--
++    private fun notifyState() {
++        runCatching { getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification()) }
+     }
+ 
 -    /**
 -     * The one piece of the server's own recovery this watch has to add.
 -     *
@@ -4023,10 +4034,8 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..5aace3775838771c2fb09dca29e249eb
 -        Diag.info(TAG, "nothing is hidden and the server is down: asking for a start")
 -        runCatching { ShizukuReceiverStarter.start(applicationContext, forceStart = true, reason = "hiding-watch") }
 -            .onFailure { Diag.warn(TAG, "asking for a start failed", it) }
-+    private fun notifyState() {
-+        runCatching { getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification()) }
-     }
- 
+-    }
+-
 -    private fun notify(notification: Notification) {
 -        runCatching {
 -            getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification)
@@ -4115,12 +4124,15 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..5aace3775838771c2fb09dca29e249eb
 -                else -> R.string.force_dark_notification_title
 +            .setSmallIcon(R.drawable.ic_system_icon).setContentIntent(open).setOngoing(true)
 +
-+        if (holding()) {
-+            val failure = Hiding.failure()
++        val failure = Hiding.failure()
++        if (holding() || failure != null) {
 +            val hasMembers = Hiding.hasSessionMembers()
++            val legacy = Hiding.legacyRecoveryLabels()
 +            val unavailable = hasMembers && !Hiding.canWatch()
-+            val title = if (failure == null) R.string.hiding_notification_title else R.string.hiding_exit_failed_title
++            val title = if (failure != null || legacy != null || !hasMembers || unavailable)
++                R.string.hiding_exit_failed_title else R.string.hiding_notification_title
 +            val text = failure ?: when {
++                legacy != null -> getString(R.string.hiding_legacy_unknown, legacy)
 +                !hasMembers -> getString(R.string.hiding_legacy_saved)
 +                unavailable -> getString(R.string.hiding_foreground_unavailable)
 +                else -> getString(R.string.hiding_session_notification)
@@ -4136,8 +4148,8 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..5aace3775838771c2fb09dca29e249eb
 -                else -> getString(R.string.force_dark_notification_watching)
 +            val action = when {
 +                failure != null -> R.string.hiding_retry_exit
-+                hasMembers -> R.string.hiding_exit
-+                else -> R.string.hiding_restore
++                legacy != null || !hasMembers -> R.string.hiding_restore
++                else -> R.string.hiding_exit
              }
 -            builder
 -                .setContentTitle(getString(title))
@@ -4145,12 +4157,7 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..5aace3775838771c2fb09dca29e249eb
 -            return builder.build()
 +            return builder.setContentTitle(getString(title)).setContentText(text)
 +                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-+                .addAction(0, getString(action), broadcast(Hiding.ACTION_RESTORE_HIDING, 0)).build()
-+        }
-+        if (Hiding.isPaused()) {
-+            return builder.setContentTitle(getString(R.string.hiding_notification_paused_title))
-+                .setContentText(getString(R.string.hiding_notification_paused_text))
-+                .addAction(0, getString(R.string.hiding_resume), broadcast(Hiding.ACTION_RESUME_HIDING, 1)).build()
++                .addAction(0, getString(action), restoreIntent()).build()
          }
  
 -        builder
@@ -4162,9 +4169,9 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..5aace3775838771c2fb09dca29e249eb
 -                broadcast(Hiding.ACTION_RESTORE_HIDING, 0)
 +        val rotating = RotationOverride.applied()
 +        val (title, text) = when {
-+            Hiding.isActive() && !Hiding.canWatch() -> R.string.hiding_notification_stopped_title to
-+                getString(R.string.hiding_foreground_unavailable)
-+            Hiding.isActive() -> R.string.hiding_notification_idle_title to getString(R.string.hiding_notification_watching)
++            Hiding.hasWorkToDo() -> if (Hiding.canWatch()) {
++                R.string.hiding_notification_idle_title to getString(R.string.hiding_notification_watching)
++            } else R.string.hiding_notification_stopped_title to getString(R.string.hiding_foreground_unavailable)
 +            rotating != null -> R.string.rotation_notification_title to
 +                getString(R.string.rotation_notification_text, rotating.packageName)
 +            RotationOverride.hasForceWork() -> R.string.rotation_notification_watching_title to
@@ -4186,8 +4193,8 @@ index 9f8a608d987228c8c3bf7c514279a47a8dde73d9..5aace3775838771c2fb09dca29e249eb
 -            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
 -        )
 -
-+    private fun broadcast(action: String, code: Int) = PendingIntent.getBroadcast(
-+        this, code, Intent(this, HidingRestoreReceiver::class.java).setAction(action),
++    private fun restoreIntent() = PendingIntent.getBroadcast(
++        this, 0, Intent(this, HidingRestoreReceiver::class.java).setAction(Hiding.ACTION_RESTORE_HIDING),
 +        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
 +    )
  }
@@ -4948,7 +4955,7 @@ index 63ce3c009d7fd42725cde5fc9b8796b6ee06c39d..9f5b616938f71696545f527bc8dbb1ba
                  R.string.activities_gone
              } else {
 diff --git a/manager/src/main/java/moe/shizuku/manager/ui/screen/HidingScreen.kt b/manager/src/main/java/moe/shizuku/manager/ui/screen/HidingScreen.kt
-index 6c7942cdaea4e26bf4eae7ba73853a8a909c723e..b9b893e912876902f8d224f9d96a294330696b15 100644
+index 6c7942cdaea4e26bf4eae7ba73853a8a909c723e..de5fb5cf97e4afacf8f676acb62d44184c17cbfd 100644
 --- a/manager/src/main/java/moe/shizuku/manager/ui/screen/HidingScreen.kt
 +++ b/manager/src/main/java/moe/shizuku/manager/ui/screen/HidingScreen.kt
 @@ -18,7 +18,9 @@ import androidx.compose.material3.Icon
@@ -4990,7 +4997,7 @@ index 6c7942cdaea4e26bf4eae7ba73853a8a909c723e..b9b893e912876902f8d224f9d96a2943
  private data class ModeRow(
      val signal: Signal,
      val enabled: Boolean,
-@@ -91,6 +87,15 @@ fun HidingScreen(
+@@ -91,6 +87,14 @@ fun HidingScreen(
  
      var rows by remember { mutableStateOf<List<ModeRow>>(emptyList()) }
      var restartOnOpen by remember { mutableStateOf(false) }
@@ -5001,12 +5008,11 @@ index 6c7942cdaea4e26bf4eae7ba73853a8a909c723e..b9b893e912876902f8d224f9d96a2943
 +    var failure by remember { mutableStateOf(Hiding.failure()) }
 +    var recovery by remember { mutableStateOf(Hiding.holdsSettings()) }
 +    var hasMembers by remember { mutableStateOf(Hiding.hasSessionMembers()) }
-+    var paused by remember { mutableStateOf(Hiding.isPaused()) }
 +    var legacyLabels by remember { mutableStateOf(Hiding.legacyRecoveryLabels()) }
      var refresh by remember { mutableIntStateOf(0) }
  
      // Read whenever this screen is come back to. The switches here are not the only place a mode
-@@ -100,6 +105,12 @@ fun HidingScreen(
+@@ -100,6 +104,11 @@ fun HidingScreen(
  
      LaunchedEffect(refresh) {
          restartOnOpen = Hiding.isRestartOnOpenEnabled()
@@ -5014,12 +5020,11 @@ index 6c7942cdaea4e26bf4eae7ba73853a8a909c723e..b9b893e912876902f8d224f9d96a2943
 +        failure = Hiding.failure()
 +        recovery = Hiding.holdsSettings()
 +        hasMembers = Hiding.hasSessionMembers()
-+        paused = Hiding.isPaused()
 +        legacyLabels = Hiding.legacyRecoveryLabels()
          rows = withContext(Dispatchers.IO) {
              // The first screen most people reach hiding from, so the two grants it needs are asked
              // for here and not left to a settings page somebody has to go and find. Nothing is
-@@ -117,6 +128,62 @@ fun HidingScreen(
+@@ -117,6 +126,62 @@ fun HidingScreen(
          }
      }
  
@@ -5082,25 +5087,21 @@ index 6c7942cdaea4e26bf4eae7ba73853a8a909c723e..b9b893e912876902f8d224f9d96a2943
      /**
       * Flips one mode, then reads it back.
       *
-@@ -166,6 +233,47 @@ fun HidingScreen(
+@@ -166,6 +231,43 @@ fun HidingScreen(
                  ),
                  verticalArrangement = Arrangement.spacedBy(8.dp)
              ) {
-+            if (recovery || paused) {
++            if (recovery || failure != null) {
 +                item {
 +                    val action = when {
 +                        legacyLabels != null -> R.string.hiding_legacy_confirm
 +                        failure != null -> R.string.hiding_retry_exit
 +                        hasMembers -> R.string.hiding_exit
-+                        recovery -> R.string.hiding_restore
-+                        else -> R.string.hiding_resume
++                        else -> R.string.hiding_restore
 +                    }
 +                    val detail = legacyLabels?.let { stringResource(R.string.hiding_legacy_unknown, it) }
-+                        ?: failure ?: stringResource(when {
-+                            hasMembers -> R.string.hiding_session_notification
-+                            recovery -> R.string.hiding_legacy_saved
-+                            else -> R.string.hiding_notification_paused_text
-+                        })
++                        ?: failure ?: stringResource(if (hasMembers) R.string.hiding_session_notification
++                            else R.string.hiding_legacy_saved)
 +                    SegmentedCard {
 +                        ListItem(
 +                            headlineContent = { Text(stringResource(action)) },
@@ -5113,7 +5114,7 @@ index 6c7942cdaea4e26bf4eae7ba73853a8a909c723e..b9b893e912876902f8d224f9d96a2943
 +                                    scope.launch {
 +                                        try {
 +                                            withContext(Dispatchers.IO + NonCancellable) {
-+                                                if (recovery) Hiding.exitNow() else Hiding.resume()
++                                                Hiding.exitNow()
 +                                                HidingWatchService.refresh(context)
 +                                            }
 +                                        } finally {
@@ -5130,7 +5131,7 @@ index 6c7942cdaea4e26bf4eae7ba73853a8a909c723e..b9b893e912876902f8d224f9d96a2943
              items(rows, key = { it.signal.name }) { row ->
                  // The icon and the route both come from the feature the signal belongs to, which
                  // is where the two are decided; a signal with no feature has no list to open.
-@@ -198,13 +306,7 @@ fun HidingScreen(
+@@ -198,13 +300,7 @@ fun HidingScreen(
                                  // must not do: over this wire there is nothing it can do.
                                  if (row.carriesSession) {
                                      Text(
@@ -5145,7 +5146,7 @@ index 6c7942cdaea4e26bf4eae7ba73853a8a909c723e..b9b893e912876902f8d224f9d96a2943
                                          style = MaterialTheme.typography.bodySmall,
                                          color = MaterialTheme.colorScheme.error
                                      )
-@@ -221,6 +323,15 @@ fun HidingScreen(
+@@ -221,6 +317,15 @@ fun HidingScreen(
                  }
              }
  
@@ -5161,6 +5162,19 @@ index 6c7942cdaea4e26bf4eae7ba73853a8a909c723e..b9b893e912876902f8d224f9d96a2943
                  item {
                      SegmentedCard {
                          ListItem(
+diff --git a/manager/src/main/java/moe/shizuku/manager/ui/screen/HomeScreen.kt b/manager/src/main/java/moe/shizuku/manager/ui/screen/HomeScreen.kt
+index d65a3c65047ae2ea1deff60a4f00b96960dfd13a..c76bd539c43b128b5cf577b38c87732232fc72c7 100644
+--- a/manager/src/main/java/moe/shizuku/manager/ui/screen/HomeScreen.kt
++++ b/manager/src/main/java/moe/shizuku/manager/ui/screen/HomeScreen.kt
+@@ -287,7 +287,7 @@ fun HomeScreen(bottomPadding: Dp) {
+         // Not the watch being up, which is a different question with two other answers: it is up
+         // for force dark as well, and up for a list that a mode has been switched off around.
+         // Only hiding that is armed and live makes the warning under it true.
+-        hidingActive = HidingWatchService.isRunning() && Hiding.isActive()
++        hidingActive = HidingWatchService.isRunning() && Hiding.hasWorkToDo()
+         // A start that is already running has nothing left to report; without this a
+         // "starting" state from a path that finishes elsewhere would stick.
+         if (running) {
 diff --git a/manager/src/main/java/moe/shizuku/manager/ui/screen/InstallerScreen.kt b/manager/src/main/java/moe/shizuku/manager/ui/screen/InstallerScreen.kt
 index a31dffdd329102812a6bc95a0584bf7e2e4a674f..1b3a1d1b028b3b14dea47118af88f28751c42042 100644
 --- a/manager/src/main/java/moe/shizuku/manager/ui/screen/InstallerScreen.kt
@@ -5198,9 +5212,18 @@ index a31dffdd329102812a6bc95a0584bf7e2e4a674f..1b3a1d1b028b3b14dea47118af88f287
                                      ) { Text(stringResource(R.string.install_open)) }
                                  }
 diff --git a/manager/src/main/java/moe/shizuku/manager/ui/screen/LabsToggleScreen.kt b/manager/src/main/java/moe/shizuku/manager/ui/screen/LabsToggleScreen.kt
-index d8d258eec64f45e17490dc89413a3bd385add70e..dd4468ec978ae51e82b7aaf7bdc6734e484ea358 100644
+index d8d258eec64f45e17490dc89413a3bd385add70e..b1a64002f43ecad46282071714bfe5fc8aee4d82 100644
 --- a/manager/src/main/java/moe/shizuku/manager/ui/screen/LabsToggleScreen.kt
 +++ b/manager/src/main/java/moe/shizuku/manager/ui/screen/LabsToggleScreen.kt
+@@ -337,7 +337,7 @@ fun LabsToggleScreen(
+             // has to find. Nothing is shown: there is no decision in it.
+             withContext(Dispatchers.IO) { HidingGrants.ensureQuietly() }
+         }
+-        if (feature.signal != null && Hiding.isActive()) {
++        if (feature.signal != null && Hiding.hasWorkToDo()) {
+             withContext(Dispatchers.IO) { HidingWatchService.refresh(context) }
+         }
+         vpnClient = Hiding.chosenVpnClient()
 @@ -976,23 +976,15 @@ fun LabsToggleScreen(
                              },
                              supportingContent = {
@@ -5402,9 +5425,258 @@ index 43a423e121fe6cd096102149f01ecdc962d5e9ac..9c6109376e36634244f430995bf9843c
              )
  
              val requestBuilder = OneTimeWorkRequestBuilder<AdbStartWorker>()
+diff --git a/manager/src/main/res/values-ar/strings.xml b/manager/src/main/res/values-ar/strings.xml
+index 1e4fa1051e96250dbd5674713e338cd6d9e6026d..df01147e195e4fba7b119c631682c200fa139466 100644
+--- a/manager/src/main/res/values-ar/strings.xml
++++ b/manager/src/main/res/values-ar/strings.xml
+@@ -568,9 +568,6 @@ intent:#Intent;action=android.intent.action.VIEW;data=https://example.com;end
+     <string name="rotation_notification_text">مقفل ل %1$s.</string>
+     <string name="rotation_notification_watching_title">التحكم في الدوران مفعل</string>
+     <string name="rotation_notification_watching">في انتظار تطبيق على قائمة الدوران.</string>
+-    <string name="hiding_notification_paused_title">تم إيقاف الإخفاء مؤقتًا</string>
+-    <string name="hiding_notification_paused_text">تمت استعادة إعداداتك. سيتم إخفاؤها مجددًا بالنسبة للتطبيقات المدرجة لديك.</string>
+-    <string name="hiding_resume">إستئناف</string>
+     <string name="hiding_start_again">ابدأ من جديد</string>
+     <string name="hiding_notification_stopped_title">الاخفاء متوقف</string>
+     <string name="hiding_notification_stopped_text">تطبيق Shizuku لا يعمل، لذا لا يمكن لخاصية الإخفاء رصد التطبيق المفتوح حالياً. تمت استعادة جميع الإعدادات المخفية.</string>
+diff --git a/manager/src/main/res/values-cs/strings.xml b/manager/src/main/res/values-cs/strings.xml
+index 8a6c3b5ccbc1c0a1a0fd5662b56ddb402e5f2617..eb01732cc025b99fb5b7b9ce4c3340f56883b3f2 100644
+--- a/manager/src/main/res/values-cs/strings.xml
++++ b/manager/src/main/res/values-cs/strings.xml
+@@ -486,9 +486,6 @@
+     <string name="rotation_notification_text">Uzamčeno pro %1$s.</string>
+     <string name="rotation_notification_watching_title">Ovládání otáčení je zapnuto</string>
+     <string name="rotation_notification_watching">Čekání na aplikaci na seznamu otáčení.</string>
+-    <string name="hiding_notification_paused_title">Skrývání je pozastaveno</string>
+-    <string name="hiding_notification_paused_text">Vaše nastavení jsou obnovena. Pokračujte v jejich skrývání pro zobrazené aplikace.</string>
+-    <string name="hiding_resume">Pokračovat</string>
+     <string name="hiding_start_again">Začít znovu</string>
+     <string name="hiding_notification_stopped_title">Skrývání zastaveno</string>
+     <string name="hiding_notification_stopped_text">Shizuku není spuštěn, takže skrytí nemůže zjistit, která aplikace je otevřená. Všechna skrytá nastavení byla obnovena.</string>
+diff --git a/manager/src/main/res/values-de/strings.xml b/manager/src/main/res/values-de/strings.xml
+index 99aa331358d7d48395bb347392dcfe85cf4ce6e2..44e0fc82ca01db0c477b42caa15d649f5e2ca509 100644
+--- a/manager/src/main/res/values-de/strings.xml
++++ b/manager/src/main/res/values-de/strings.xml
+@@ -330,9 +330,6 @@
+     <string name="hiding_notification_text">Tippen, um sie wiederherzustellen.</string>
+     <string name="hiding_notification_idle_title">Verbergen ist aktiv</string>
+     <string name="hiding_notification_watching">Die Apps auf Ihrer Liste werden überwacht.</string>
+-    <string name="hiding_notification_paused_title">Verbergen ist pausiert</string>
+-    <string name="hiding_notification_paused_text">Ihre Einstellungen wurden wiederhergestellt. Setzen Sie das Verbergen für die Apps auf Ihrer Liste fort.</string>
+-    <string name="hiding_resume">Fortsetzen</string>
+     <string name="hiding_start_again">Erneut starten</string>
+     <string name="hiding_notification_stopped_title">Verbergen beendet</string>
+     <string name="hiding_notification_stopped_text">Shizuku läuft nicht, daher kann das Verbergen nicht erkennen, welche App geöffnet ist. Alle verborgenen Einstellungen wurden wiederhergestellt.</string>
+diff --git a/manager/src/main/res/values-es/strings.xml b/manager/src/main/res/values-es/strings.xml
+index 6d015285f8f1b6fdfaac5d1a78f146564b9553bd..761669b66dadd33485ee4055c314664c5ad9b731 100644
+--- a/manager/src/main/res/values-es/strings.xml
++++ b/manager/src/main/res/values-es/strings.xml
+@@ -482,9 +482,6 @@
+     <string name="rotation_notification_text">Bloqueada para %1$s.</string>
+     <string name="rotation_notification_watching_title">El control de rotación está activado</string>
+     <string name="rotation_notification_watching">Esperando una aplicación en la lista de rotación.</string>
+-    <string name="hiding_notification_paused_title">La ocultación está en pausa</string>
+-    <string name="hiding_notification_paused_text">Sus configuraciones se han restaurado. Se reanuda su ocultación para las aplicaciones de su lista.</string>
+-    <string name="hiding_resume">Reanudar</string>
+     <string name="hiding_start_again">Iniciar de nuevo</string>
+     <string name="hiding_notification_stopped_title">Ocultación detenida</string>
+     <string name="hiding_notification_stopped_text">Shizuku no se está ejecutando, por lo que la ocultación no puede detectar qué aplicación está abierta. Se han restaurado todas las configuraciones ocultas.</string>
+diff --git a/manager/src/main/res/values-fi/strings.xml b/manager/src/main/res/values-fi/strings.xml
+index abb83ef53bf821350a7d89d49d315eb9cd3eb26b..3e36eb3785179f9ffd957b623e4e246ba7573cb4 100644
+--- a/manager/src/main/res/values-fi/strings.xml
++++ b/manager/src/main/res/values-fi/strings.xml
+@@ -374,9 +374,6 @@
+     <string name="hiding_notification_text">Napauta palauttaaksesi ne.</string>
+     <string name="hiding_notification_idle_title">Piilottaminen on päällä</string>
+     <string name="hiding_notification_watching">Katsotaan listattuja sovelluksia.</string>
+-    <string name="hiding_notification_paused_title">Piilottaminen on keskeytetty</string>
+-    <string name="hiding_notification_paused_text">Asetuksesi palautetaan. Jatka piilottamista listattuihin sovelluksiin.</string>
+-    <string name="hiding_resume">Jatka</string>
+     <string name="hiding_start_again">Aloita uudelleen</string>
+     <string name="hiding_notification_stopped_title">Piilottaminen pysäytetty</string>
+     <string name="hiding_notification_stopped_text">Shizuku ei ole käynnissä, joten piilotus ei voi havaita mikä sovellus on auki. Kaikki piilotetut asetukset on palautettu.</string>
+diff --git a/manager/src/main/res/values-hu/strings.xml b/manager/src/main/res/values-hu/strings.xml
+index 52342501f5b3f1fc2a0e38a22ea8e71cad6fcc7b..9fa222e224dc9559bde8d92a640dde1057b1b0c7 100644
+--- a/manager/src/main/res/values-hu/strings.xml
++++ b/manager/src/main/res/values-hu/strings.xml
+@@ -487,9 +487,6 @@ A Shizuku közvetlenül a párbeszédpanelből olvassa be a kódot és a portot,
+     <string name="rotation_notification_text">Zárolva %1$s számára.</string>
+     <string name="rotation_notification_watching_title">A tájolásvezérlés be van kapcsolva</string>
+     <string name="rotation_notification_watching">Várakozás egy alkalmazásra a tájolási listáról.</string>
+-    <string name="hiding_notification_paused_title">Elrejtés szüneteltetve</string>
+-    <string name="hiding_notification_paused_text">A beállításaid visszaálltak. Folytasd a rejtésüket a listázott alkalmazásoknál.</string>
+-    <string name="hiding_resume">Folytatás</string>
+     <string name="hiding_start_again">Indítás újra</string>
+     <string name="hiding_notification_stopped_title">Elrejtés leállítva</string>
+     <string name="hiding_notification_stopped_text">A Shizuku nem fut, ezért az elrejtés funkció nem tudja felismerni, melyik alkalmazás van megnyitva. Az összes elrejtett beállítás visszaállt.</string>
+diff --git a/manager/src/main/res/values-id/strings.xml b/manager/src/main/res/values-id/strings.xml
+index 730e7162d7064b066ca0e7f288e5e461a850eb6b..314be276f1b1d4e6d126bf45cde513b9107eaae6 100644
+--- a/manager/src/main/res/values-id/strings.xml
++++ b/manager/src/main/res/values-id/strings.xml
+@@ -494,9 +494,6 @@
+     <string name="rotation_notification_text">Terkunci selama %1$s.</string>
+     <string name="rotation_notification_watching_title">Kontrol rotasi aktif</string>
+     <string name="rotation_notification_watching">Menunggu aplikasi dalam daftar rotasi.</string>
+-    <string name="hiding_notification_paused_title">Menyembunyikan dijeda</string>
+-    <string name="hiding_notification_paused_text">Pengaturan Anda telah dipulihkan. Lanjutkan menyembunyikannya untuk aplikasi Anda di daftar.</string>
+-    <string name="hiding_resume">Lanjutkan</string>
+     <string name="hiding_start_again">Mulai lagi</string>
+     <string name="hiding_notification_stopped_title">Menyembunyikan berhenti</string>
+     <string name="hiding_notification_stopped_text">Shizuku tidak berjalan, jadi menyembunyikan tidak bisa mendeteksi aplikasi yang terbuka. Semua pengaturan tersembunyi telah dipulihkan.</string>
+diff --git a/manager/src/main/res/values-it/strings.xml b/manager/src/main/res/values-it/strings.xml
+index 632855d3e7416f48e6aaf669b12e20444afc1520..4fb23afa2b540f1e444b9a0d4cb0243bd33de16a 100644
+--- a/manager/src/main/res/values-it/strings.xml
++++ b/manager/src/main/res/values-it/strings.xml
+@@ -482,9 +482,6 @@
+     <string name="rotation_notification_text">Bloccato per %1$s.</string>
+     <string name="rotation_notification_watching_title">Controllo rotazione attivo</string>
+     <string name="rotation_notification_watching">In attesa di un\'app nell\'elenco di rotazione.</string>
+-    <string name="hiding_notification_paused_title">Modalità nascosta in pausa</string>
+-    <string name="hiding_notification_paused_text">Le impostazioni sono state ripristinate. Riattiva la modalità nascosta per le app in elenco.</string>
+-    <string name="hiding_resume">Riattiva</string>
+     <string name="hiding_start_again">Riavvia</string>
+     <string name="hiding_notification_stopped_title">Modalità nascosta interrotta</string>
+     <string name="hiding_notification_stopped_text">Shizuku non è in esecuzione, quindi la modalità nascosta non può rilevare quale app è aperta. Tutte le impostazioni nascoste sono state ripristinate.</string>
+diff --git a/manager/src/main/res/values-ja/strings.xml b/manager/src/main/res/values-ja/strings.xml
+index 5e33c4a59a9a1f1ea4e2162dcda1ab64a21477ff..0f967b2c95c658f417a810aee4179a9f0d7954c5 100644
+--- a/manager/src/main/res/values-ja/strings.xml
++++ b/manager/src/main/res/values-ja/strings.xml
+@@ -480,9 +480,6 @@
+     <string name="rotation_notification_text">%1$sの間、固定されています。</string>
+     <string name="rotation_notification_watching_title">画面回転の制御が有効です</string>
+     <string name="rotation_notification_watching">画面回転の一覧にあるアプリを待機中です。</string>
+-    <string name="hiding_notification_paused_title">非表示は一時停止しています</string>
+-    <string name="hiding_notification_paused_text">設定が復元されました。リストに登録されたアプリに対する設定の非表示を再開してください。</string>
+-    <string name="hiding_resume">再開</string>
+     <string name="hiding_start_again">再度開始</string>
+     <string name="hiding_notification_stopped_title">非表示を停止しました</string>
+     <string name="hiding_notification_stopped_text">Shizukuが動作していないため、非表示機能はどのアプリが開いているかを検出できません。非表示にしていたすべての設定が復元されました。</string>
+diff --git a/manager/src/main/res/values-ko/strings.xml b/manager/src/main/res/values-ko/strings.xml
+index 1340fb710d75931066be52de919fcdeffe54cc70..a80f8163295efe5b12b0c58e8ed7b315a5238acd 100644
+--- a/manager/src/main/res/values-ko/strings.xml
++++ b/manager/src/main/res/values-ko/strings.xml
+@@ -423,7 +423,6 @@
+     <string name="log_session_delete">삭제</string>
+     <string name="log_session_deleted">%1$s 삭제됨</string>
+     <string name="log_session_running">기록중</string>
+-    <string name="hiding_resume">재시작</string>
+     <string name="tab_settings">설정</string>
+     <string name="home_status_started_with">현재</string>
+     <string name="home_status_started_default">기본</string>
+diff --git a/manager/src/main/res/values-no/strings.xml b/manager/src/main/res/values-no/strings.xml
+index 80f7050d913ae6a3780b364e6c97249a7544f3a6..9fa64357ec471b53cc7681a84822d6f4a667e5ed 100644
+--- a/manager/src/main/res/values-no/strings.xml
++++ b/manager/src/main/res/values-no/strings.xml
+@@ -346,9 +346,6 @@
+     <string name="hiding_notification_text">Trykk for å gjenopprette dem.</string>
+     <string name="hiding_notification_idle_title">Skjuling er på</string>
+     <string name="hiding_notification_watching">Ser på dine oppførte apper.</string>
+-    <string name="hiding_notification_paused_title">Skjuling er satt på pause</string>
+-    <string name="hiding_notification_paused_text">Innstillingene dine er gjenopprettet. Fortsett å skjule dem for dine liste apper.</string>
+-    <string name="hiding_resume">Fortsett</string>
+     <string name="hiding_start_again">Begynn på nytt</string>
+     <string name="hiding_notification_stopped_title">Skjuling stoppet</string>
+     <string name="hiding_notification_stopped_text">Shizuku kjører ikke, så skjuler ikke hvilken app som er åpen. Alle skjulte innstillinger har blitt gjenopprettet.</string>
+diff --git a/manager/src/main/res/values-pl/strings.xml b/manager/src/main/res/values-pl/strings.xml
+index 441499c07f9c3c3b08fded9af7d22086dc482a9f..e8cfb8906e4c7f4cd3b577e895c23365a4bf6565 100644
+--- a/manager/src/main/res/values-pl/strings.xml
++++ b/manager/src/main/res/values-pl/strings.xml
+@@ -347,9 +347,6 @@
+     <string name="hiding_notification_text">Dotknij, aby je przywrócić.</string>
+     <string name="hiding_notification_idle_title">Ukrywanie jest włączone</string>
+     <string name="hiding_notification_watching">Ogląda twoje wymienione aplikacje.</string>
+-    <string name="hiding_notification_paused_title">Ukrywanie jest wstrzymane</string>
+-    <string name="hiding_notification_paused_text">Twoje ustawienia zostały przywrócone. Wznów ukryj je dla twoich aplikacji.</string>
+-    <string name="hiding_resume">Wznów</string>
+     <string name="hiding_start_again">Rozpocznij ponownie</string>
+     <string name="hiding_notification_stopped_title">Ukrywanie zatrzymane</string>
+     <string name="hiding_notification_stopped_text">Shizuku nie jest uruchomiony, więc ukrywanie nie może wykryć, która aplikacja jest otwarta. Wszystkie ukryte ustawienia zostały przywrócone.</string>
+diff --git a/manager/src/main/res/values-pt-rBR/strings.xml b/manager/src/main/res/values-pt-rBR/strings.xml
+index f9f4cdcf0b2def2343b555e7eab2d849a0799ce8..ce24a7866257158e5e43367b6b1f205747703713 100644
+--- a/manager/src/main/res/values-pt-rBR/strings.xml
++++ b/manager/src/main/res/values-pt-rBR/strings.xml
+@@ -470,9 +470,6 @@
+     <string name="rotation_notification_text">Rotação travada para %1$s.</string>
+     <string name="rotation_notification_watching_title">Controle de rotação está ativado</string>
+     <string name="rotation_notification_watching">Esperando um aplicativo na lista de rotação.</string>
+-    <string name="hiding_notification_paused_title">A ocultação está pausada</string>
+-    <string name="hiding_notification_paused_text">Suas configurações foram restauradas. Resume ocultá-las para seus aplicativos listados.</string>
+-    <string name="hiding_resume">Retomar</string>
+     <string name="hiding_start_again">Começar novamente</string>
+     <string name="hiding_notification_stopped_title">Ocultação interrompida</string>
+     <string name="hiding_notification_stopped_text">Shizuku não está em execução, então esconder não pode detectar qual aplicativo está aberto. Todas as configurações ocultas foram restauradas.</string>
+diff --git a/manager/src/main/res/values-ro/strings.xml b/manager/src/main/res/values-ro/strings.xml
+index 4ba8ca1eff6b19b31e7ca0b39ffaa98f24729cc7..c738dffbfe9b674e8521cf20026f2327eac3f66c 100644
+--- a/manager/src/main/res/values-ro/strings.xml
++++ b/manager/src/main/res/values-ro/strings.xml
+@@ -496,9 +496,6 @@
+     <string name="rotation_notification_text">Blocat pentru %1$s.</string>
+     <string name="rotation_notification_watching_title">Funcția de control al rotației este activată</string>
+     <string name="rotation_notification_watching">Se așteaptă o aplicație în lista de rotație.</string>
+-    <string name="hiding_notification_paused_title">Ascunderea este întreruptă</string>
+-    <string name="hiding_notification_paused_text">Setările tale au fost restaurate. Reia ascunderea lor pentru aplicațiile listate.</string>
+-    <string name="hiding_resume">Continuă</string>
+     <string name="hiding_start_again">Începe din nou</string>
+     <string name="hiding_notification_stopped_title">Ascundere oprită</string>
+     <string name="hiding_notification_stopped_text">Shizuku nu rulează, deci ascunderea nu poate detecta ce aplicație este deschisă. Toate setările ascunse au fost restaurate.</string>
+diff --git a/manager/src/main/res/values-ru/strings.xml b/manager/src/main/res/values-ru/strings.xml
+index 231e0093db4eabf1bb39980232eb019ba038e64b..588ddbb4d1d186ed0c9d5daa3c53d320ce5097d9 100644
+--- a/manager/src/main/res/values-ru/strings.xml
++++ b/manager/src/main/res/values-ru/strings.xml
+@@ -486,9 +486,6 @@
+     <string name="rotation_notification_text">Заблокирован для %1$s.</string>
+     <string name="rotation_notification_watching_title">Контроль поворота включён</string>
+     <string name="rotation_notification_watching">Ожидание приложения в листе поворота.</string>
+-    <string name="hiding_notification_paused_title">Скрытие приостановлено</string>
+-    <string name="hiding_notification_paused_text">Ваши настройки восстановлены. Возобновите их скрытие для приложений из списка.</string>
+-    <string name="hiding_resume">Возобновить</string>
+     <string name="hiding_start_again">Запустить снова</string>
+     <string name="hiding_notification_stopped_title">Скрытие остановлено</string>
+     <string name="hiding_notification_stopped_text">Shizuku не запущен, поэтому скрытие не может определить, какое приложение открыто. Все скрытые настройки восстановлены.</string>
+diff --git a/manager/src/main/res/values-tr/strings.xml b/manager/src/main/res/values-tr/strings.xml
+index db49d98057c824e84c9d3e34970bfe3ea7108241..fbce129f2972b729515d1bdedd9147bee53a4f75 100644
+--- a/manager/src/main/res/values-tr/strings.xml
++++ b/manager/src/main/res/values-tr/strings.xml
+@@ -492,9 +492,6 @@
+     <string name="rotation_notification_text">%1$s kilitlendi.</string>
+     <string name="rotation_notification_watching_title">Döndürme kontrolü açık</string>
+     <string name="rotation_notification_watching">Döndürme listesindeki uygulama bekleniyor.</string>
+-    <string name="hiding_notification_paused_title">Gizleme duraklatıldı</string>
+-    <string name="hiding_notification_paused_text">Ayarlarınız geri yüklendi. Listelediğiniz uygulamalar için onları gizlemeyi devam ettirin.</string>
+-    <string name="hiding_resume">Devam et</string>
+     <string name="hiding_start_again">Tekrar başlat</string>
+     <string name="hiding_notification_stopped_title">Gizleme durduruldu</string>
+     <string name="hiding_notification_stopped_text">Shizuku çalışmıyor, bu nedenle gizleme hangi uygulamanın çalıştığını algılayamaz. Tüm gizli ayarlar geri yüklendi.</string>
+diff --git a/manager/src/main/res/values-uk/strings.xml b/manager/src/main/res/values-uk/strings.xml
+index 7adc34b2ddca51ca78c94a6ff15dfeb7d44a0abc..2d66291da9b3cce32b6fa6b68b65954666a726a6 100644
+--- a/manager/src/main/res/values-uk/strings.xml
++++ b/manager/src/main/res/values-uk/strings.xml
+@@ -483,9 +483,6 @@
+     <string name="rotation_notification_text">Заблоковано для %1$s.</string>
+     <string name="rotation_notification_watching_title">Керування поворотом увімкнено</string>
+     <string name="rotation_notification_watching">Очікуємо на застосунок зі списку повороту.</string>
+-    <string name="hiding_notification_paused_title">Приховування призупинено</string>
+-    <string name="hiding_notification_paused_text">Ваші налаштування відновлено. Відновіть приховування для застосунків зі списку.</string>
+-    <string name="hiding_resume">Відновити</string>
+     <string name="hiding_start_again">Запустити заново</string>
+     <string name="hiding_notification_stopped_title">Приховування зупинене</string>
+     <string name="hiding_notification_stopped_text">Shizuku не запущено, тому приховування не може визначити, який застосунок відкрито. Усі приховані налаштування відновлено.</string>
+diff --git a/manager/src/main/res/values-vi/strings.xml b/manager/src/main/res/values-vi/strings.xml
+index 5f02fb3fd9a8bf51b861fb040972e46c5f95fc7a..c65478ee1dbbde48de68e39568cfbc165e18391a 100644
+--- a/manager/src/main/res/values-vi/strings.xml
++++ b/manager/src/main/res/values-vi/strings.xml
+@@ -380,8 +380,6 @@
+     <string name="hiding_notification_watching">Đang theo dõi các ứng dụng đã liệt kê của bạn.</string>
+     <string name="rotation_notification_title">Đã khóa xoay</string>
+     <string name="rotation_notification_watching_title">Đã bật điều khiển xoay</string>
+-    <string name="hiding_notification_paused_title">Đã tạm dừng ẩn</string>
+-    <string name="hiding_notification_paused_text">Cài đặt của bạn đã được khôi phục. Tiếp tục ẩn chúng cho các ứng dụng đã liệt kê của bạn.</string>
+     <string name="hiding_start_again">Bắt đầu lại</string>
+     <string name="hiding_notification_stopped_title">Đã dừng ẩn</string>
+     <string name="hiding_notification_stopped_text">Shizuku hiện không chạy, do đó tính năng ẩn không thể phát hiện ứng dụng nào đang mở. Tất cả cài đặt ẩn đã được khôi phục.</string>
 diff --git a/manager/src/main/res/values-zh-rCN/hiding_session_strings.xml b/manager/src/main/res/values-zh-rCN/hiding_session_strings.xml
 new file mode 100644
-index 0000000000000000000000000000000000000000..6786935847b65d84aa73f0cb5e6cc7fc320b652b
+index 0000000000000000000000000000000000000000..3a3fd689a2f262ffe978b6f8b7d372b6228eda47
 --- /dev/null
 +++ b/manager/src/main/res/values-zh-rCN/hiding_session_strings.xml
 @@ -0,0 +1,27 @@
@@ -5413,19 +5685,19 @@ index 0000000000000000000000000000000000000000..6786935847b65d84aa73f0cb5e6cc7fc
 +    <string name="hiding_exit_delay">自动退出延时</string>
 +    <string name="hiding_exit_delay_seconds">%1$d 秒</string>
 +    <string name="hiding_exit_delay_range">请输入 %1$d 至 %2$d 秒之间的整数。</string>
-+    <string name="hiding_exit">退出隐藏</string>
++    <string name="hiding_exit">结束隐藏会话</string>
 +    <string name="hiding_retry_exit">重试退出</string>
 +    <string name="hiding_exit_failed_title">隐藏会话需要处理</string>
-+    <string name="hiding_session_notification">退出隐藏会停止会话中的应用并恢复已保存的设置。</string>
-+    <string name="hiding_legacy_saved">恢复上一版本保存的设置。</string>
++    <string name="hiding_session_notification">关闭相关应用，恢复原设置。</string>
++    <string name="hiding_legacy_saved">恢复已保存的设置。</string>
 +    <string name="hiding_legacy_unknown">缺少以下设置的原始值：%1$s。请在 Android 系统设置中调整这些开关，然后回到隐藏设置确认。</string>
 +    <string name="hiding_legacy_confirm">确认已恢复设置</string>
 +    <string name="hiding_open_cancelled">无法以隐藏模式打开应用。</string>
 +    <string name="hiding_check_failed">无法应用或确认以下设置：%1$s。</string>
 +    <string name="hiding_restore_failed">无法确认以下设置已恢复：%1$s。已保留保存的值。</string>
 +    <string name="hiding_record_failed">无法保存隐藏会话。</string>
-+    <string name="hiding_recovery_required">隐藏会话需要恢复。请使用「退出隐藏」继续。</string>
-+    <string name="hiding_foreground_unavailable">无法读取前台应用。请检查使用情况访问权限，或选择「退出隐藏」。</string>
++    <string name="hiding_recovery_required">隐藏会话需要恢复。请前往隐藏设置处理。</string>
++    <string name="hiding_foreground_unavailable">无法读取前台应用。请检查使用情况访问权限。</string>
 +    <string name="hiding_start_busy">Shizuku 正在启动。请等待启动结束后重试。</string>
 +    <string name="hiding_stop_failed">无法确认已强行停止 %1$s。已保留保存的值。</string>
 +    <string name="hiding_reconnect_timeout">等待可用的 Shizuku 连接超时。</string>
@@ -5435,9 +5707,32 @@ index 0000000000000000000000000000000000000000..6786935847b65d84aa73f0cb5e6cc7fc
 +    <string name="hiding_reconnect_manual">当前启动方式需要手动连接 Shizuku。连接后请重试退出。</string>
 +    <string name="hiding_reconnect_user_stop">Shizuku 已手动停止。请自行启动后重试退出。</string>
 +</resources>
+diff --git a/manager/src/main/res/values-zh-rCN/strings.xml b/manager/src/main/res/values-zh-rCN/strings.xml
+index 2f2ae97dc13b3ac75b10d604924fa03776498af1..fd4161927bc6820d1baebdc4c9e96bf45ed5e6eb 100644
+--- a/manager/src/main/res/values-zh-rCN/strings.xml
++++ b/manager/src/main/res/values-zh-rCN/strings.xml
+@@ -455,7 +455,7 @@
+     <string name="home_hiding_active_note">打开已隐藏的应用时 Shizuku 可能会停止，因为隐藏可能会关闭调试连接。应用关闭后 Shizuku 会再次启动。</string>
+     <string name="hiding_vpn_client_none">未选择：请选择 VPN 应用</string>
+     <string name="hiding_notification_channel">隐藏</string>
+-    <string name="hiding_notification_title">设置已隐藏</string>
++    <string name="hiding_notification_title">隐藏中</string>
+     <string name="hiding_notification_text">点击还原设置。</string>
+     <string name="hiding_notification_idle_title">隐藏已开启</string>
+     <string name="hiding_notification_watching">正在监视名单中的应用。</string>
+@@ -463,9 +463,6 @@
+     <string name="rotation_notification_text">已为 %1$s 锁定。</string>
+     <string name="rotation_notification_watching_title">旋转控制已开启</string>
+     <string name="rotation_notification_watching">正在等待旋转列表中的应用启动。</string>
+-    <string name="hiding_notification_paused_title">隐藏已暂停</string>
+-    <string name="hiding_notification_paused_text">设置已还原。可为列表中的应用恢复隐藏。</string>
+-    <string name="hiding_resume">恢复隐藏</string>
+     <string name="hiding_start_again">重新开始</string>
+     <string name="hiding_notification_stopped_title">隐藏已停止</string>
+     <string name="hiding_notification_stopped_text">Shizuku 未运行，隐藏功能无法检测当前打开的应用。所有已隐藏的设置均已还原。</string>
 diff --git a/manager/src/main/res/values-zh-rTW/hiding_session_strings.xml b/manager/src/main/res/values-zh-rTW/hiding_session_strings.xml
 new file mode 100644
-index 0000000000000000000000000000000000000000..367db7edf87c62b858252d3e073389c36065f1c4
+index 0000000000000000000000000000000000000000..e27c0f99329b64b23b89b032280808668b9337a8
 --- /dev/null
 +++ b/manager/src/main/res/values-zh-rTW/hiding_session_strings.xml
 @@ -0,0 +1,27 @@
@@ -5446,19 +5741,19 @@ index 0000000000000000000000000000000000000000..367db7edf87c62b858252d3e073389c3
 +    <string name="hiding_exit_delay">自動退出延遲</string>
 +    <string name="hiding_exit_delay_seconds">%1$d 秒</string>
 +    <string name="hiding_exit_delay_range">請輸入 %1$d 至 %2$d 秒之間的整數。</string>
-+    <string name="hiding_exit">退出隱藏</string>
++    <string name="hiding_exit">結束隱藏工作階段</string>
 +    <string name="hiding_retry_exit">重試退出</string>
 +    <string name="hiding_exit_failed_title">隱藏工作階段需要處理</string>
-+    <string name="hiding_session_notification">退出隱藏會停止工作階段中的應用程式並還原已儲存的設定。</string>
-+    <string name="hiding_legacy_saved">還原上一版本儲存的設定。</string>
++    <string name="hiding_session_notification">關閉相關應用程式，還原原始設定。</string>
++    <string name="hiding_legacy_saved">還原已儲存的設定。</string>
 +    <string name="hiding_legacy_unknown">缺少以下設定的原始值：%1$s。請在 Android 系統設定中調整這些開關，然後回到隱藏設定確認。</string>
 +    <string name="hiding_legacy_confirm">確認已還原設定</string>
 +    <string name="hiding_open_cancelled">無法以隱藏模式開啟應用程式。</string>
 +    <string name="hiding_check_failed">無法套用或確認以下設定：%1$s。</string>
 +    <string name="hiding_restore_failed">無法確認以下設定已還原：%1$s。已保留儲存的值。</string>
 +    <string name="hiding_record_failed">無法儲存隱藏工作階段。</string>
-+    <string name="hiding_recovery_required">隱藏工作階段需要復原。請使用「退出隱藏」繼續。</string>
-+    <string name="hiding_foreground_unavailable">無法讀取前景應用程式。請檢查使用情況存取權，或選擇「退出隱藏」。</string>
++    <string name="hiding_recovery_required">隱藏工作階段需要復原。請前往隱藏設定處理。</string>
++    <string name="hiding_foreground_unavailable">無法讀取前景應用程式。請檢查使用情況存取權。</string>
 +    <string name="hiding_start_busy">Shizuku 正在啟動。請等待啟動結束後重試。</string>
 +    <string name="hiding_stop_failed">無法確認已強制停止 %1$s。已保留儲存的值。</string>
 +    <string name="hiding_reconnect_timeout">等候可用的 Shizuku 連線逾時。</string>
@@ -5468,9 +5763,32 @@ index 0000000000000000000000000000000000000000..367db7edf87c62b858252d3e073389c3
 +    <string name="hiding_reconnect_manual">目前的啟動方式需要手動連線至 Shizuku。連線後請重試退出。</string>
 +    <string name="hiding_reconnect_user_stop">Shizuku 已手動停止。請自行啟動後重試退出。</string>
 +</resources>
+diff --git a/manager/src/main/res/values-zh-rTW/strings.xml b/manager/src/main/res/values-zh-rTW/strings.xml
+index 3719c867f7b9d0c107b0a001df220d8dfeb930bf..22a83578316c7d8e23f23e05aaf15394f1208225 100644
+--- a/manager/src/main/res/values-zh-rTW/strings.xml
++++ b/manager/src/main/res/values-zh-rTW/strings.xml
+@@ -472,7 +472,7 @@
+     <string name="home_hiding_active_note">Shizuku 可能會在隱藏應用程式開啟時停止，因為隱藏可能會關閉偵錯連線。Shizuku 將在應用程式關閉時再次啟動。</string>
+     <string name="hiding_vpn_client_none">未選擇：選擇 VPN 應用程式</string>
+     <string name="hiding_notification_channel">隱藏</string>
+-    <string name="hiding_notification_title">設定已隱藏</string>
++    <string name="hiding_notification_title">隱藏中</string>
+     <string name="hiding_notification_text">點選以還原設定。</string>
+     <string name="hiding_notification_idle_title">隱藏已開啟</string>
+     <string name="hiding_notification_watching">正在監視你列出的應用程式。</string>
+@@ -480,9 +480,6 @@
+     <string name="rotation_notification_text">已為 %1$s 鎖定。</string>
+     <string name="rotation_notification_watching_title">旋轉控制已開啟</string>
+     <string name="rotation_notification_watching">正在等待旋轉清單中的應用程式。</string>
+-    <string name="hiding_notification_paused_title">隱藏已暫停</string>
+-    <string name="hiding_notification_paused_text">設定已還原。可為清單中的應用程式恢復隱藏。</string>
+-    <string name="hiding_resume">恢復隱藏</string>
+     <string name="hiding_start_again">重新開始</string>
+     <string name="hiding_notification_stopped_title">隱藏已停止</string>
+     <string name="hiding_notification_stopped_text">Shizuku 未執行，隱藏功能無法偵測目前開啟的應用程式。所有已隱藏的設定均已還原。</string>
 diff --git a/manager/src/main/res/values/hiding_session_strings.xml b/manager/src/main/res/values/hiding_session_strings.xml
 new file mode 100644
-index 0000000000000000000000000000000000000000..189861ef50fa802b9c3a72ce639e65ba713dc6c4
+index 0000000000000000000000000000000000000000..e2361bfba8037cd39817af87259502ff917ca6c7
 --- /dev/null
 +++ b/manager/src/main/res/values/hiding_session_strings.xml
 @@ -0,0 +1,27 @@
@@ -5479,19 +5797,19 @@ index 0000000000000000000000000000000000000000..189861ef50fa802b9c3a72ce639e65ba
 +    <string name="hiding_exit_delay">Automatic exit delay</string>
 +    <string name="hiding_exit_delay_seconds">%1$d seconds</string>
 +    <string name="hiding_exit_delay_range">Enter a whole number of seconds from %1$d to %2$d.</string>
-+    <string name="hiding_exit">Exit hiding</string>
++    <string name="hiding_exit">End hiding session</string>
 +    <string name="hiding_retry_exit">Retry exit</string>
 +    <string name="hiding_exit_failed_title">Hiding needs attention</string>
-+    <string name="hiding_session_notification">Exit hiding to stop the session apps and restore the saved settings.</string>
-+    <string name="hiding_legacy_saved">Restore the settings saved by the previous version.</string>
++    <string name="hiding_session_notification">Close session apps and restore settings.</string>
++    <string name="hiding_legacy_saved">Restore the saved settings.</string>
 +    <string name="hiding_legacy_unknown">Original values are missing for %1$s. Set these switches in Android Settings, then confirm in Hiding settings.</string>
 +    <string name="hiding_legacy_confirm">Confirm settings restored</string>
 +    <string name="hiding_open_cancelled">Could not open the app with hiding.</string>
 +    <string name="hiding_check_failed">Could not apply or confirm %1$s.</string>
 +    <string name="hiding_restore_failed">Could not confirm restoration of %1$s. Saved values are kept.</string>
 +    <string name="hiding_record_failed">Could not save the hiding session.</string>
-+    <string name="hiding_recovery_required">A hiding session needs recovery. Use Exit hiding to continue.</string>
-+    <string name="hiding_foreground_unavailable">Could not read the foreground apps. Check usage access or use Exit hiding.</string>
++    <string name="hiding_recovery_required">A hiding session needs recovery. Open Hiding settings to continue.</string>
++    <string name="hiding_foreground_unavailable">Could not read foreground apps. Check usage access.</string>
 +    <string name="hiding_start_busy">Shizuku has a start in progress. Try again when it finishes.</string>
 +    <string name="hiding_stop_failed">Could not confirm force-stop for %1$s. Saved values are kept.</string>
 +    <string name="hiding_reconnect_timeout">Timed out waiting for a usable Shizuku connection.</string>
@@ -5501,6 +5819,30 @@ index 0000000000000000000000000000000000000000..189861ef50fa802b9c3a72ce639e65ba
 +    <string name="hiding_reconnect_manual">This start mode needs a manual Shizuku connection. Connect it and retry exit.</string>
 +    <string name="hiding_reconnect_user_stop">Shizuku was stopped manually. Start it yourself, then retry exit.</string>
 +</resources>
+diff --git a/manager/src/main/res/values/strings.xml b/manager/src/main/res/values/strings.xml
+index 1e3c1693d2dc082c240a0e3bfbd62c51accbc8b2..ba24d00528de8412a6a18536797dfe480448fa17 100644
+--- a/manager/src/main/res/values/strings.xml
++++ b/manager/src/main/res/values/strings.xml
+@@ -502,7 +502,7 @@
+     <string name="hiding_vpn_client_none">Not chosen: select the VPN app</string>
+ 
+     <string name="hiding_notification_channel">Hiding</string>
+-    <string name="hiding_notification_title">Settings are hidden</string>
++    <string name="hiding_notification_title">Hiding</string>
+     <string name="hiding_notification_text">Tap to restore them.</string>
+ 
+     <string name="hiding_notification_idle_title">Hiding is on</string>
+@@ -513,10 +513,6 @@
+     <string name="rotation_notification_watching_title">Rotation control is on</string>
+     <string name="rotation_notification_watching">Waiting for an app on the rotation list.</string>
+ 
+-    <string name="hiding_notification_paused_title">Hiding is paused</string>
+-    <string name="hiding_notification_paused_text">Your settings are restored. Resume hiding them for your listed apps.</string>
+-
+-    <string name="hiding_resume">Resume</string>
+     <string name="hiding_start_again">Start again</string>
+ 
+     <string name="hiding_notification_stopped_title">Hiding stopped</string>
 diff --git a/manager/src/test/java/moe/shizuku/manager/adb/AdbKeyStorageTest.kt b/manager/src/test/java/moe/shizuku/manager/adb/AdbKeyStorageTest.kt
 new file mode 100644
 index 0000000000000000000000000000000000000000..84525833825631670d94ec05bf9474b4b2652507
@@ -5645,6 +5987,139 @@ index 0000000000000000000000000000000000000000..84525833825631670d94ec05bf9474b4
 +            initVerify(identity.public)
 +            update(challenge)
 +            assertTrue("The saved identity must sign the challenge", verify(signature))
++        }
++    }
++}
+diff --git a/manager/src/test/java/moe/shizuku/manager/manage/HidingHoldTest.kt b/manager/src/test/java/moe/shizuku/manager/manage/HidingHoldTest.kt
+index 06536e47e48f9a7568dd6d649bf0f13eec294c54..c7a53886559480ea293314c6dbf5561636896524 100644
+--- a/manager/src/test/java/moe/shizuku/manager/manage/HidingHoldTest.kt
++++ b/manager/src/test/java/moe/shizuku/manager/manage/HidingHoldTest.kt
+@@ -112,6 +112,15 @@ class HidingHoldTest {
+ 
+     // ---- stops the manager made -----------------------------------------------------
+ 
++    @Test
++    fun `a cached resume before a force-stop cannot start another session`() {
++        val stops = Hiding.ManagerStops()
++        stops.record("example.fixture.target", 2_000L)
++        assertFalse(stops.acceptsResume("example.fixture.target", 1_000L, 2_001L))
++        assertTrue(stops.acceptsResume("example.fixture.target", 2_001L, 2_001L))
++        assertTrue(stops.acceptsResume("example.fixture.other", 1_000L, 2_001L))
++    }
++
+     @Test
+     fun `a stop of one app is not forgotten when another app is stopped`() {
+         val stops = Hiding.ManagerStops()
+diff --git a/manager/src/test/java/moe/shizuku/manager/manage/HidingRecoveryTest.kt b/manager/src/test/java/moe/shizuku/manager/manage/HidingRecoveryTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..945050dd66acf07c1bd1128cd839d02156675b9d
+--- /dev/null
++++ b/manager/src/test/java/moe/shizuku/manager/manage/HidingRecoveryTest.kt
+@@ -0,0 +1,107 @@
++package moe.shizuku.manager.manage
++
++import android.content.SharedPreferences
++import kotlinx.coroutines.runBlocking
++import moe.shizuku.manager.ShizukuSettings
++import moe.shizuku.manager.utils.EmptySharedPreferencesImpl
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class HidingRecoveryTest {
++    private val target = "example.fixture.target"
++    private val rule = "hiding_apps_DEVELOPER_OPTIONS"
++    private val paused = "hiding_paused"
++    private val legacy = "hiding_hidden_keys"
++    private val failure = "hiding_session_failure"
++    private val originals = "hiding_originals_USB_DEBUGGING"
++    private val unknownKey = "global/development_settings_enabled"
++    private val savedKey = "global/adb_enabled"
++
++    @Test
++    fun oldPauseAloneDoesNotPreventMonitoringOrHidingOnLaunch() = runBlocking {
++        withPreferences(paused to true, rule to setOf(target)) { values ->
++            assertTrue(Hiding.hasWorkToDo())
++            assertTrue(Hiding.hasLaunchRules(target))
++            assertFalse(Hiding.holdsSettings())
++            assertFalse(Hiding.needsRecoveryBeforeEntry())
++            values["hiding_disabled_signals"] = setOf("DEVELOPER_OPTIONS")
++            assertFalse(Hiding.hasLaunchRules(target))
++            assertFalse(Hiding.hasWorkToDo())
++        }
++    }
++
++    @Test
++    fun confirmingTheLastLegacyValueReturnsToMonitoring() = runBlocking {
++        withPreferences(rule to setOf(target), legacy to setOf(unknownKey)) { values ->
++            assertTrue(Hiding.needsRecoveryBeforeEntry())
++            assertNull(Hiding.acknowledgeLegacyRecovery())
++            assertFalse(Hiding.needsRecoveryBeforeEntry())
++            assertTrue(Hiding.hasWorkToDo())
++            assertTrue(Hiding.hasLaunchRules(target))
++            assertFalse(paused in values)
++        }
++    }
++
++    @Test
++    fun confirmingUnknownLegacyValuesLeavesKnownOriginalsForRecovery() = runBlocking {
++        withPreferences(rule to setOf(target), legacy to setOf(unknownKey, savedKey),
++            originals to setOf("$savedKey=1"), failure to "Legacy confirmation needed") { values ->
++            assertTrue(Hiding.needsRecoveryBeforeEntry())
++            assertNull(Hiding.acknowledgeLegacyRecovery())
++            assertEquals(setOf(savedKey), values[legacy])
++            assertEquals(setOf("$savedKey=1"), values[originals])
++            assertFalse(paused in values)
++            assertNull(Hiding.failure())
++            assertTrue(Hiding.needsRecoveryBeforeEntry())
++        }
++    }
++
++    @Test
++    fun retryClearsAnInterruptedExitFailureEvenAfterItsLastRecordWasCleared() = runBlocking {
++        withPreferences(rule to setOf(target), failure to "Exit was interrupted") { values ->
++            assertFalse(Hiding.holdsSettings())
++            assertTrue(Hiding.needsRecoveryBeforeEntry())
++            Hiding.exitNow()
++            assertNull(Hiding.failure())
++            assertFalse(paused in values)
++            assertFalse(Hiding.needsRecoveryBeforeEntry())
++            assertTrue(Hiding.hasWorkToDo())
++            assertTrue(Hiding.hasLaunchRules(target))
++        }
++    }
++
++    // Run the real preference gates and journal edits against an isolated in-memory store.
++    private suspend fun withPreferences(vararg held: Pair<String, Any>, check: suspend (MutableMap<String, Any>) -> Unit) {
++        val values = mutableMapOf(*held)
++        val prefs = object : EmptySharedPreferencesImpl() {
++            override fun getAll() = values.toMap()
++            override fun contains(key: String) = key in values
++            override fun getBoolean(key: String, defValue: Boolean) = values[key] as? Boolean ?: defValue
++            override fun getString(key: String, defValue: String?) = values[key] as? String ?: defValue
++            override fun getStringSet(key: String, defValues: Set<String>?) =
++                (values[key] as? Set<*>)?.filterIsInstance<String>()?.toSet() ?: defValues
++
++            override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor by super.edit() {
++                private val edits = mutableMapOf<String, Any?>()
++                override fun putBoolean(key: String, value: Boolean) = apply { edits[key] = value }
++                override fun putStringSet(key: String, values: Set<String>?) = apply { edits[key] = values }
++                override fun remove(key: String) = apply { edits[key] = null }
++                override fun commit(): Boolean {
++                    edits.forEach { (key, value) -> if (value == null) values.remove(key) else values[key] = value }
++                    return true
++                }
++            }
++        }
++        val field = ShizukuSettings::class.java.getDeclaredField("sPreferences").apply { isAccessible = true }
++        val previous = field.get(null)
++        field.set(null, prefs)
++        try {
++            check(values)
++        } finally {
++            field.set(null, previous)
 +        }
 +    }
 +}
