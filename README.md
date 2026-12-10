@@ -50,7 +50,9 @@ python3 tools/verify-abi.py ../shizuku-next-app/manager/build/outputs/apk/debug/
 
 ## 版本说明
 
-本补丁集版本为 `14.0.43-next.6`，`versionCode` 为 2217（`.5` 为 2216，`.4` 为 2215，`.3` 为 2214）。release 文件名为 `shizuku-v14.0.43-next.6-release.apk`，仅包含 `arm64-v8a` 原生库。打包追溯使用 artifact 的补丁提交 SHA。下次发布时，在补丁中提高 `versionCode` 并同已发版本核对。
+本补丁集版本为 `14.0.43-next.7`，`versionCode` 为 2218（`.6` 为 2217，`.5` 为 2216，`.4` 为 2215，`.3` 为 2214）。release 文件名为 `shizuku-v14.0.43-next.7-release.apk`，仅包含 `arm64-v8a` 原生库。打包追溯使用 artifact 的补丁提交 SHA。下次发布时，在补丁中提高 `versionCode` 并同已发版本核对。
+
+`.7` 将待机时的常规监控通知拆分为「隐藏（空闲监控）」。Android 8.0 及以上可在系统的 Shizuku 通知设置中单独关闭该类别，原「隐藏」类别及其已有设置保留。Android 7.x 沿用原有通知行为。不新增应用内开关。见[系统通知类别](patches/hiding-restore-delay/README.md#系统通知类别)。
 
 `.6` 的正常活动会话通知（简体中文）：
 
@@ -59,8 +61,6 @@ python3 tools/verify-abi.py ../shizuku-next-app/manager/build/outputs/apk/debug/
 - 按钮：结束隐藏会话
 
 英文和繁体中文使用对应的简短文案。手动结束只影响当次会话，成功后继续监控。旧的暂停机制和“恢复隐藏”入口已移除，升级后忽略旧暂停标记。旧恢复记录和失败重试入口保留，详见[隐藏会话补丁说明](patches/hiding-restore-delay/README.md)。
-
-本地通知修复不更改版本号。Android 8.0 起，可在系统的 Shizuku 通知设置中分别调整「隐藏（空闲监控）」和「隐藏」，无需应用内开关。见[系统通知类别](patches/hiding-restore-delay/README.md#系统通知类别)。
 
 `.5` 修复无障碍恢复和失败回滚的读回确认：按组件集合核对服务列表，在同一个 3 秒窗口内确认已保存的无障碍设置。
 
