@@ -623,10 +623,10 @@ index 409a6188d9fef6d8f5a6c5039302f4dbc2fcc864..071469c8f60b772005e376139660158d
              if (e is AdbPairingRequiredException) throw e
              if (e is SSLException || e.isCertificateUnknown()) {
 diff --git a/manager/src/main/java/moe/shizuku/manager/manage/Hiding.kt b/manager/src/main/java/moe/shizuku/manager/manage/Hiding.kt
-index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..4f1b66119faefb29914ecbcd2e4c7595bfc62057 100644
+index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..0814f437f3a00aaf1745253f700878397b45376c 100644
 --- a/manager/src/main/java/moe/shizuku/manager/manage/Hiding.kt
 +++ b/manager/src/main/java/moe/shizuku/manager/manage/Hiding.kt
-@@ -1,980 +1,892 @@
+@@ -1,980 +1,888 @@
  package moe.shizuku.manager.manage
  
  import android.app.ActivityManager
@@ -1829,13 +1829,9 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..4f1b66119faefb29914ecbcd2e4c7595
 +        }
 +        val selected = ordered(keys.filter { it.id in values })
 +        val expected = selected.associateWith { values.getValue(it.id) }
-+        val before = readSettings(selected, "restore_read_current")
-+        val toRestore = before.unconfirmed(expected)
-+        if (toRestore.isNotEmpty()) {
-+            val refused = toRestore.filter { key -> !put(key, expected.getValue(key), "restore_failed") }
-+            val unconfirmed = refused + verifySettings(expected, "restore_failed")
-+            if (unconfirmed.isNotEmpty()) failed += labels(unconfirmed)
-+        }
++        val unconfirmed = settingsReader.restoreHidingSettings(expected,
++            write = { key, value -> put(key, value, "restore_failed") }, logFailure = ::logSettingsFailure)
++        if (unconfirmed.isNotEmpty()) failed += labels(unconfirmed)
 +        if (failed.isNotEmpty()) fail(R.string.hiding_restore_failed, failed.joinToString())
 +    }
 +
@@ -2370,7 +2366,7 @@ index fb4518cc357c7cd4f6bb82d79ec73686cf93e794..4f1b66119faefb29914ecbcd2e4c7595
          @Synchronized
          fun forget(packageName: String, at: Long) {
              stops[packageName]?.remove(at)
-@@ -983,401 +895,4 @@ object Hiding {
+@@ -983,401 +891,4 @@ object Hiding {
          @Synchronized
          fun clear() = stops.clear()
      }
@@ -3193,6 +3189,123 @@ index 0000000000000000000000000000000000000000..3046d3b5c11e9d29724a46460bbd777f
 +        separated = false
 +    }
 +    throw HidingSettingsDumpException("incomplete_global_table")
++}
+diff --git a/manager/src/main/java/moe/shizuku/manager/manage/HidingSettingsRestore.kt b/manager/src/main/java/moe/shizuku/manager/manage/HidingSettingsRestore.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..18e464e7f34af62811a34e38511d0ba07396eee2
+--- /dev/null
++++ b/manager/src/main/java/moe/shizuku/manager/manage/HidingSettingsRestore.kt
+@@ -0,0 +1,111 @@
++package moe.shizuku.manager.manage
++
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.withTimeoutOrNull
++
++private val accessibilityServices = Signal.ACCESSIBILITY.keys.first()
++private const val ACCESSIBILITY_RESTORE_MS = 3_000L
++private const val ACCESSIBILITY_READ_INTERVAL_MS = 100L
++
++/** [expected] contains only saved keys, in the caller's restore order. */
++internal suspend fun HidingSettingsReader.restoreHidingSettings(
++    expected: Map<SettingKey, String?>,
++    write: (SettingKey, String?) -> Boolean,
++    logFailure: (String, List<SettingKey>, String) -> Unit
++): List<SettingKey> {
++    val accessibility = expected.filterKeys { it in Signal.ACCESSIBILITY.keys }
++    val other = expected.filterKeys { it !in accessibility }
++    val before = read(expected.keys.toList()) { failed, reason -> logFailure("restore_read_current", failed, reason) }
++    val toRestore = before.unconfirmed(other).toSet() + accessibilityRestoreFailures(accessibility, before).keys
++    if (toRestore.isEmpty()) return emptyList()
++    // Use the saved spelling (or null), not the comparison form. Preserve failures even if
++    // a later read agrees, e.g. if the platform changed the value despite a refused write.
++    val refused = expected.keys.filter { it in toRestore && !write(it, expected.getValue(it)) }
++
++    // Keep the one-shot readback, including any debug dump, outside the accessibility window.
++    val actual = read(other.keys.toList()) { failed, reason -> logFailure("restore_failed", failed, reason) }
++    val otherFailures = actual.unconfirmed(other)
++    val mismatched = otherFailures.filter(actual::containsKey)
++    if (mismatched.isNotEmpty()) logFailure("restore_failed", mismatched, "value_mismatch")
++
++    val accessibilityFailures = confirmAccessibilityRestore(accessibility)
++    for ((key, reason) in accessibilityFailures) logFailure("restore_failed", listOf(key), reason)
++    return refused + otherFailures + accessibilityFailures.keys
++}
++
++private suspend fun HidingSettingsReader.confirmAccessibilityRestore(
++    expected: Map<SettingKey, String?>
++): Map<SettingKey, String> {
++    if (expected.isEmpty()) return emptyMap()
++    val keys = expected.keys.toList()
++    var pending = accessibilityRestoreFailures(expected, emptyMap())
++    val confirmed = withTimeoutOrNull(ACCESSIBILITY_RESTORE_MS) {
++        while (true) {
++            // Only the final unconfirmed read is logged. Read the saved pair together on
++            // each pass: the platform can change the master as the service list settles.
++            val next = accessibilityRestoreFailures(expected, read(keys) { _, _ -> })
++            if (next.isEmpty()) break
++            pending = next
++            delay(ACCESSIBILITY_READ_INTERVAL_MS)
++        }
++        true
++    } == true
++    return if (confirmed) emptyMap() else pending
++}
++
++internal fun accessibilityRestoreFailures(
++    expected: Map<SettingKey, String?>,
++    actual: Map<SettingKey, String?>
++): Map<SettingKey, String> = buildMap {
++    for ((key, saved) in expected) {
++        val reason = when {
++            key !in actual -> "accessibility_read_failed count=1"
++            key == accessibilityServices -> serviceListMismatch(saved, actual[key])
++            actual[key] != saved -> "accessibility_switch_pending count=1"
++            else -> null
++        }
++        if (reason != null) put(key, reason)
++    }
++}
++
++private fun serviceListMismatch(saved: String?, actual: String?): String? {
++    val (expected, invalidSaved) = accessibilityComponents(saved)
++    val (readBack, invalidRead) = accessibilityComponents(actual)
++    if (invalidSaved != 0 || invalidRead != 0) {
++        return "accessibility_service_format saved_invalid=$invalidSaved read_invalid=$invalidRead"
++    }
++    val missing = expected.count { it !in readBack }
++    val extra = readBack.count { it !in expected }
++    return if (missing == 0 && extra == 0) null else "accessibility_services_mismatch missing=$missing extra=$extra"
++}
++
++private val packageName = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)*")
++
++/**
++ * AOSP treats null and empty fields as no components. Expand a leading dot as ComponentName
++ * does, but count malformed nonempty fields instead of silently dropping them.
++ */
++private fun accessibilityComponents(value: String?): Pair<Set<String>, Int> {
++    val components = mutableSetOf<String>()
++    var malformed = 0
++    for (token in value.orEmpty().split(':')) {
++        if (token.isEmpty()) continue
++        val pkg = token.substringBefore('/', "")
++        val name = token.substringAfter('/', "")
++        val fullName = if (name.startsWith('.')) pkg + name else name
++        if (!packageName.matches(pkg) || !fullName.isClassName()) malformed++
++        else components += "$pkg/$fullName"
++    }
++    return components to malformed
++}
++
++private fun String.isClassName(): Boolean = split('.').all { segment ->
++    if (segment.isEmpty() || !Character.isJavaIdentifierStart(segment.codePointAt(0))) return@all false
++    var offset = 0
++    while (offset < segment.length) {
++        val codePoint = segment.codePointAt(offset)
++        if (!Character.isJavaIdentifierPart(codePoint) || Character.isIdentifierIgnorable(codePoint)) return@all false
++        offset += Character.charCount(codePoint)
++    }
++    true
 +}
 diff --git a/manager/src/main/java/moe/shizuku/manager/manage/PackageTools.kt b/manager/src/main/java/moe/shizuku/manager/manage/PackageTools.kt
 index 40de5628b5f7b66b26184f7bcb2a0f71967a7f95..4f176a9a47084fc6f826aed31188ab5942eee0ad 100644
@@ -5991,6 +6104,182 @@ index 0000000000000000000000000000000000000000..ed98c25da17348abc2816672ea331162
 +        ))
 +        assertFalse(binderAlive)
 +        assertEquals(4, snapshots)
++    }
++}
+diff --git a/manager/src/test/java/moe/shizuku/manager/manage/HidingSettingsRestoreTest.kt b/manager/src/test/java/moe/shizuku/manager/manage/HidingSettingsRestoreTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..82bb8d92feda6caa5b0205d6190f41600a8481b3
+--- /dev/null
++++ b/manager/src/test/java/moe/shizuku/manager/manage/HidingSettingsRestoreTest.kt
+@@ -0,0 +1,170 @@
++package moe.shizuku.manager.manage
++
++import kotlinx.coroutines.runBlocking
++import kotlinx.coroutines.withTimeout
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class HidingSettingsRestoreTest {
++    private val services = Signal.ACCESSIBILITY.keys[0]
++    private val master = Signal.ACCESSIBILITY.keys[1]
++    private val first = "example.fixture.alpha/example.fixture.alpha.Reader"
++    private val second = "example.fixture.beta/.Outer\$Helper"
++    private val saved = "$first:$second"
++    private val equivalent = "example.fixture.beta/example.fixture.beta.Outer\$Helper:example.fixture.alpha/.Reader"
++
++    @Test
++    fun equivalentCurrentListSkipsWrites() = runBlocking {
++        val fixture = Fixture { key, _ -> if (key == services) ":$equivalent::$first:" else "1" }
++        assertEquals(emptyList<SettingKey>(), fixture.restore(linkedMapOf(services to saved, master to "1")))
++        assertEquals(listOf(services, master), fixture.reads)
++        assertTrue(fixture.writes.isEmpty())
++        assertTrue(fixture.logs.isEmpty())
++    }
++
++    @Test
++    fun legacyListOnlyIsWrittenUnchangedAndConfirmedOnFirstRead() = runBlocking {
++        val records = setOf("${services.id}=$saved")
++        val original = decodeHidingValues(records)
++        val fixture = Fixture { key, read ->
++            assertEquals(services, key)
++            if (read == 0) "" else equivalent
++        }
++        assertTrue(withTimeout(1_000L) { fixture.restore(mapOf(services to original.getValue(services.id))) }.isEmpty())
++        assertEquals(listOf(services to saved), fixture.writes)
++        assertEquals(listOf(services, services), fixture.reads)
++        assertEquals(records, encodeHidingValues(original))
++    }
++
++    @Test
++    fun confirmedAbsentAndEmptyServiceListsAreEquivalent() = runBlocking {
++        for ((saved, current) in listOf(null to "", "" to null, null to "::")) {
++            val fixture = Fixture { _, _ -> current }
++            assertTrue(fixture.restore(mapOf(services to saved)).isEmpty())
++            assertTrue(fixture.writes.isEmpty())
++            assertEquals(listOf(services), fixture.reads)
++        }
++        val fixture = Fixture { _, read -> if (read == 0) first else "" }
++        assertTrue(fixture.restore(mapOf(services to null)).isEmpty())
++        assertEquals(listOf(services to null), fixture.writes)
++    }
++
++    @Test
++    fun legacyMasterOnlyWithNullOriginalStillRequiresExactReadback() = runBlocking {
++        val original = decodeHidingValues(setOf(master.id))
++        val fixture = Fixture { key, read ->
++            assertEquals(master, key)
++            if (read < 2) "0" else null
++        }
++        assertTrue(fixture.restore(mapOf(master to original.getValue(master.id))).isEmpty())
++        assertEquals(listOf(master to null), fixture.writes)
++        assertEquals(listOf(master, master, master), fixture.reads)
++    }
++
++    @Test
++    fun missingExtraAndMalformedComponentsCannotConfirm() {
++        val expected = mapOf(services to saved)
++        val extra = "example.fixture.extra/.Reader"
++        fun failure(actual: String) = accessibilityRestoreFailures(expected, mapOf(services to actual))[services]
++        assertEquals("accessibility_services_mismatch missing=1 extra=0", failure(first))
++        assertEquals("accessibility_services_mismatch missing=0 extra=1", failure("$equivalent:$extra"))
++        assertEquals("accessibility_services_mismatch missing=1 extra=1", failure("$first:$extra"))
++        for (invalid in listOf("broken", " ", "/.Service", "example.fixture/", "example.fixture/.", "example.fixture/.A/B")) {
++            assertEquals("accessibility_service_format saved_invalid=0 read_invalid=1", failure("$equivalent:$invalid"))
++        }
++        val badSaved = mapOf(services to "$saved:broken")
++        assertEquals("accessibility_service_format saved_invalid=1 read_invalid=0",
++            accessibilityRestoreFailures(badSaved, mapOf(services to equivalent))[services])
++        assertEquals("accessibility_service_format saved_invalid=1 read_invalid=1",
++            accessibilityRestoreFailures(badSaved, badSaved)[services])
++    }
++
++    @Test
++    fun missingReadEntriesNeverConfirmNullOriginals() {
++        assertEquals(mapOf(services to "accessibility_read_failed count=1", master to "accessibility_read_failed count=1"),
++            accessibilityRestoreFailures(mapOf(services to null, master to null), emptyMap()))
++    }
++
++    @Test
++    fun waitsForBothAccessibilityValuesWithoutRewritingOrRereadingOtherSettings() = runBlocking {
++        val dns = Signal.PRIVATE_DNS.keys.last()
++        val transport = Signal.USB_DEBUGGING.keys.single()
++        val expected = linkedMapOf(services to saved, master to "1", dns to "fixture.example", transport to "1")
++        val fixture = Fixture { key, read ->
++            when (key) {
++                services -> when (read) {
++                    0 -> ""
++                    1 -> first // One saved service is still missing.
++                    2 -> throw IllegalStateException("synthetic provider failure")
++                    else -> equivalent
++                }
++                master -> if (read < 4) "0" else "1"
++                dns -> if (read == 0) "" else "Fixture.example" // Ordinary comparison stays exact.
++                transport -> if (read == 0) "0" else "1"
++                else -> error("unexpected key")
++            }
++        }
++        assertEquals(listOf(dns), fixture.restore(expected))
++        assertEquals(expected.toList(), fixture.writes)
++        assertEquals(expected.keys.toList(), fixture.reads.take(expected.size))
++        assertEquals(listOf(dns, dns), fixture.reads.filter { it == dns })
++        assertEquals(listOf(transport, transport), fixture.reads.filter { it == transport })
++        assertEquals(List(5) { listOf(services, master) }.flatten(), fixture.reads.filter { it in Signal.ACCESSIBILITY.keys })
++        assertEquals(listOf(Triple("restore_failed", listOf(dns), "value_mismatch")), fixture.logs)
++    }
++
++    @Test
++    fun aRefusedWriteRemainsFailedEvenWhenTheFirstReadbackMatches() = runBlocking {
++        val fixture = Fixture(writeAllowed = { it != services }) { key, read ->
++            if (key == services) (if (read == 0) "" else equivalent) else (if (read == 0) "0" else "1")
++        }
++        val expected = linkedMapOf(services to saved, master to "1")
++        assertEquals(listOf(services), fixture.restore(expected))
++        assertEquals(expected.toList(), fixture.writes)
++        assertEquals(expected.keys.toList() + expected.keys, fixture.reads)
++    }
++
++    @Test
++    fun bothAccessibilityKeysShareOneDeadlineAndMustMatchOnTheSamePass() = runBlocking {
++        var listReadyAt = 0L
++        val fixture = Fixture { key, read ->
++            if (read == 0) {
++                if (key == services) "" else "0"
++            } else {
++                if (listReadyAt == 0L) listReadyAt = System.nanoTime() + 1_500_000_000L
++                val listReady = System.nanoTime() >= listReadyAt
++                if (key == services) (if (listReady) equivalent else first) else (if (listReady) "0" else "1")
++            }
++        }
++        val expected = linkedMapOf(services to saved, master to "1")
++        val start = System.nanoTime()
++        val failed = withTimeout(4_200L) { fixture.restore(expected) }
++        val elapsed = (System.nanoTime() - start) / 1_000_000L
++        assertTrue("shared 3 s window took $elapsed ms", elapsed in 2_900L..4_150L)
++        assertEquals(listOf(master), failed)
++        assertEquals(listOf(Triple("restore_failed", listOf(master), "accessibility_switch_pending count=1")), fixture.logs)
++        assertEquals(expected.toList(), fixture.writes)
++    }
++
++    private class Fixture(
++        writeAllowed: (SettingKey) -> Boolean = { true },
++        read: (SettingKey, Int) -> String?
++    ) {
++        val reads = mutableListOf<SettingKey>()
++        val writes = mutableListOf<Pair<SettingKey, String?>>()
++        val logs = mutableListOf<Triple<String, List<SettingKey>, String>>()
++        private val allowed = writeAllowed
++        private val reader = HidingSettingsReader(readProvider = { key ->
++            val index = reads.count { it == key }
++            reads += key
++            read(key, index)
++        }, readDebugSnapshot = null)
++
++        suspend fun restore(expected: Map<SettingKey, String?>) = reader.restoreHidingSettings(expected,
++            write = { key, value ->
++                writes += key to value
++                allowed(key)
++            }, logFailure = { stage, keys, reason -> logs += Triple(stage, keys, reason) })
 +    }
 +}
 diff --git a/manager/src/test/python/test_hiding_debug_value_icu.py b/manager/src/test/python/test_hiding_debug_value_icu.py

@@ -16,6 +16,10 @@ Android 17（API 37）起，普通 `Settings.Global` 读取可能返回伪零。
 
 当前网络无法提供既有连接、用户已手动停止 Shizuku、强行停止或读回失败时，保留恢复记录，尝试撤回全部临时调试改动并提供手动重试。自动退出失败后暂停重试。退出仍需要可用 Binder 来强行停止会话成员或恢复 VPN。Android 17 无无线网络时，自动重连需要已授权且可用的经典 TCP 连接，无现成授权路线时需要手动连接。调试开关随恢复或临时回滚导致 Binder 断开后，应用仍可在本地确认设置。VPN 需要能确认当前用户的 VPN 客户端及其连接状态。
 
+无障碍恢复与失败回滚按 [AOSP Android 17 的组件集合语义](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/accessibility/java/com/android/server/accessibility/AccessibilityManagerService.java#3246)比较持久设置中的服务列表，接受顺序、全写与简写的差异。已确认的 `null`、空串和冒号间的空字段不表示任何组件；读取失败、畸形的非空字段以及服务缺项或多项均不能确认。快照保持原样，必要时按原顺序写回原始值，只写已保存的键。
+
+无障碍读回首轮相符即可通过，否则在同一个 3 秒窗口内只复读已保存的无障碍键，不重复写入。若也保存了总开关，必须在同一轮确认它已恢复。读回仍不符或写入失败时保留会话和原值。未确认日志复用原有恢复日志，只报告原因和数量，不记录设置值、组件名或包名。`HidingSettingsRestoreTest` 使用中性合成值覆盖等价比较、失败诊断、单键旧记录、延迟收敛和共享截止时间。
+
 `HidingSessionTest` 使用中性应用样例覆盖计时与取消、多个会话成员的退出顺序、停止失败及重试、无 Wi-Fi 路线选择、双开关回滚、重连超时、迟到 Binder 后的重试和旧值读取。`HidingSettingsReaderTest` 使用符合 AOSP 17 文本格式的中性样例，覆盖完整表读回、错误响应、真实原值和模拟 Binder 断开后的确认。
 
 `AdbKeyStorageTest` 使用合成密钥、模拟 Keystore 读取和内存存储验证只读加载。当前 Keystore、无标记的旧 Keystore 和软件模式都必须由夹具的原身份完成签名；身份缺失或不可读时不得写入或创建替代身份。
@@ -23,3 +27,5 @@ Android 17（API 37）起，普通 `Settings.Global` 读取可能返回伪零。
 `.3` 对 `{null}` 的右花括号补齐转义，避免 Android ICU 在初始化时拒绝编译正则。整值匹配、首个捕获组和设置值解析均保持不变。安装 PyICU（如 Ubuntu 的 `python3-icu`）后，可在重放的应用根目录运行 `python3 manager/src/test/python/test_hiding_debug_value_icu.py -v`，用宿主机 ICU 验证旧模式拒绝编译、当前源码模式能编译，并检查合法值、畸形值和捕获组。该测试不需要设备。
 
 Android 17 实机 ROM 上的应用域读回与会话行为待验。正式 ARM64 包发布后，由用户在无 Wi-Fi 启动场景用中性应用确认三项开关的受控打开、失败回滚、使用已有身份断线重连、通知退出和强停后的原值恢复。设备上的桌面直接打开、跨应用切换和回到前台也有待验证。
+
+无障碍恢复修复尚未在实机验证。现有 Android 17 实机记录仅显示 Binder 恢复后服务列表读回不匹配，未记录保存值和读回值，不能确定不匹配的原因。待在设备上确认退出和失败回滚后，已保存的服务集合与总开关都恢复。
