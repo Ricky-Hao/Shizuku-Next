@@ -50,7 +50,9 @@ python3 tools/verify-abi.py ../shizuku-next-app/manager/build/outputs/apk/debug/
 
 ## 版本说明
 
-本补丁集版本为 `14.0.43-next.7`，`versionCode` 为 2218（`.6` 为 2217，`.5` 为 2216，`.4` 为 2215，`.3` 为 2214）。release 文件名为 `shizuku-v14.0.43-next.7-release.apk`，仅包含 `arm64-v8a` 原生库。打包追溯使用 artifact 的补丁提交 SHA。下次发布时，在补丁中提高 `versionCode` 并同已发版本核对。
+本补丁集版本为 `14.0.43-next.8`，`versionCode` 为 2219（`.7` 为 2218，`.6` 为 2217，`.5` 为 2216，`.4` 为 2215，`.3` 为 2214）。release 文件名为 `shizuku-v14.0.43-next.8-release.apk`，仅包含 `arm64-v8a` 原生库。打包追溯使用 artifact 的补丁提交 SHA。下次发布时，在补丁中提高 `versionCode` 并同已发版本核对。
+
+`.8` 修复 Android 17 上读取调试开关原值时，因无关设置包含多行值、额外字段或不同间距而报 `invalid_global_row` 的问题。目标开关仍须通过严格校验。合成样例已验证，实机的具体触发行尚未确认。详见[隐藏会话补丁说明](patches/hiding-restore-delay/README.md)。
 
 `.7` 将待机时的常规监控通知拆分为「隐藏（空闲监控）」。Android 8.0 及以上可在系统的 Shizuku 通知设置中单独关闭该类别，原「隐藏」类别及其已有设置保留。Android 7.x 沿用原有通知行为。不新增应用内开关。见[系统通知类别](patches/hiding-restore-delay/README.md#系统通知类别)。
 
