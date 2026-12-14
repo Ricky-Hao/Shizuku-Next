@@ -1,5 +1,5 @@
 diff --git a/build.gradle b/build.gradle
-index c2ac05055bcbd48bb77e82dfd49bb317bd01f926..4af905adfbd43370fcec17a7e73e6ce6ba7b9d38 100644
+index c2ac05055bcbd48bb77e82dfd49bb317bd01f926..915b75153ca71ff66411d3f7fab011a55a3d67e1 100644
 --- a/build.gradle
 +++ b/build.gradle
 @@ -17,6 +17,9 @@ subprojects { subproject ->
@@ -22,6 +22,6 @@ index c2ac05055bcbd48bb77e82dfd49bb317bd01f926..4af905adfbd43370fcec17a7e73e6ce6
  ext {
 -    versionCode = gitCommitCount
 -    versionName = "${baseVersionName}${if (isBeta) "-beta" else ""}-next"
-+    versionCode = 2219
-+    versionName = "${baseVersionName}${if (isBeta) "-beta" else ""}-next.8"
++    versionCode = 2220
++    versionName = "${baseVersionName}${if (isBeta) "-beta" else ""}-next.9"
  }

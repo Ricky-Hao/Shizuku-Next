@@ -1,6 +1,6 @@
 # Shizuku-Next 小米 15 补丁集
 
-`patches` 是 `Ricky-Hao/Shizuku-Next` 的补丁维护分支。应用源码由 [manifest.json](manifest.json) 指定的上游提交和有序标准 Git diff 生成。固定上游为 `rushiranpise/Shizuku-Next:master` 的 `503e71f4c686b09243e68eb55ab0ed48f46951ad`，其中 `api` 子模块固定为 `59be73fda4b173b36ba06ff58e0c74e98cd112fa`。
+`patches` 是 `Ricky-Hao/Shizuku-Next` 的补丁维护分支。应用源码由 [manifest.json](manifest.json) 指定的上游提交和有序标准 Git diff 生成。`14.0.43-next.9` 固定到 `rushiranpise/Shizuku-Next:master` 的 `9ef95c86ee74e101bd44e688c7d606f6b64fc643`，其中 `api` 子模块固定为 `1b11e52a0fcb4371b724ba81cdb3e46e0d1921c1`。
 
 1. [隐藏会话与延迟退出](patches/hiding-restore-delay/README.md)
 2. [小米 15 arm64-v8a 构建](patches/xiaomi15-arm64/README.md)
@@ -50,9 +50,17 @@ python3 tools/verify-abi.py ../shizuku-next-app/manager/build/outputs/apk/debug/
 
 ## 版本说明
 
-本补丁集版本为 `14.0.43-next.8`，`versionCode` 为 2219（`.7` 为 2218，`.6` 为 2217，`.5` 为 2216，`.4` 为 2215，`.3` 为 2214）。release 文件名为 `shizuku-v14.0.43-next.8-release.apk`，仅包含 `arm64-v8a` 原生库。打包追溯使用 artifact 的补丁提交 SHA。下次发布时，在补丁中提高 `versionCode` 并同已发版本核对。
+`14.0.43-next.9` 的 `versionCode` 为 2220，release 文件名为 `shizuku-v14.0.43-next.9-release.apk`，仅包含 `arm64-v8a` 原生库。打包追溯使用 artifact 的补丁提交 SHA。下次发布时，在补丁中提高 `versionCode` 并同已发版本核对。
 
-`.8` 修复 Android 17 上读取调试开关原值时，因无关设置包含多行值、额外字段或不同间距而报 `invalid_global_row` 的问题。目标开关仍须通过严格校验。合成样例已验证，实机的具体触发行尚未确认。详见[隐藏会话补丁说明](patches/hiding-restore-delay/README.md)。
+**`.9` 调整了隐藏会话和退出流程。** 首次进入会话时保存三个调试开关的原值，Android 17 受限键由已授权的 Shizuku 按键读取。会话内依据本地写入结果与记录判断状态，停止成员后恢复并按键校验。读取限制、断线处理和设备待验项见[隐藏会话补丁说明](patches/hiding-restore-delay/README.md#三个调试开关)。
+
+普通启动、配对、网络等待、重试、取消与状态机均使用固定上游原文。退出需要服务且断开时，Hiding 请求正常启动并继续监测。`SYSTEM` 模式需先有可用服务。确认本用户的会话成员全部停止后才恢复设置。取消自动退出会保留会话，上游启动任务及其可选设置仍按原策略运行。详见[正常启动与退出协调](patches/hiding-restore-delay/README.md#正常启动与退出协调)。
+
+原值、已加入的成员和失败记录保留供重试。意外中断后不重演启动或退出步骤，旧记录支持手动恢复。从 `.8` 升级前，建议先结束当前会话并确认设置已经恢复。
+
+本次维护将启动前检查限定在隐藏名单的打开按钮和“重新启动应用”跳板。Activity 工具、收藏、自定义 Intent 与安装器“打开”沿用固定上游行为。Android 8.0 及以上根据隐藏、旋转和强制深色的实际状态选择[通知类别](patches/hiding-restore-delay/README.md#系统通知类别)，只有共享监控空闲时使用空闲类别。
+
+`.8` 基于 `503e71f4c686b09243e68eb55ab0ed48f46951ad`，`versionCode` 为 2219（`.7` 为 2218，`.6` 为 2217，`.5` 为 2216，`.4` 为 2215，`.3` 为 2214）。该版修复 Android 17 上读取调试开关原值时，因无关设置包含多行值、额外字段或不同间距而报 `invalid_global_row` 的问题。当时目标开关仍须通过严格校验。合成样例已验证，实机的具体触发行尚未确认。
 
 `.7` 将待机时的常规监控通知拆分为「隐藏（空闲监控）」。Android 8.0 及以上可在系统的 Shizuku 通知设置中单独关闭该类别，原「隐藏」类别及其已有设置保留。Android 7.x 沿用原有通知行为。不新增应用内开关。见[系统通知类别](patches/hiding-restore-delay/README.md#系统通知类别)。
 
@@ -68,4 +76,4 @@ python3 tools/verify-abi.py ../shizuku-next-app/manager/build/outputs/apk/debug/
 
 `.4` 修复断线退出时误拒已保存的 ADB 身份，保留 Android 17 本地设置读回与 ICU 修复。
 
-应用源自 [Shizuku-Next 固定上游](https://github.com/rushiranpise/Shizuku-Next/tree/503e71f4c686b09243e68eb55ab0ed48f46951ad)，按 [Apache-2.0](LICENSE) 许可。补丁结构参考 [LibreChat 补丁分支](https://github.com/Ricky-Hao/LibreChat/tree/061e22fef89260befa39f0e813f0b7e9f65ee846)，CI 签名接线参考 [sing-box](https://github.com/Ricky-Hao/sing-box/blob/678d3c3bdf163ad33209f990d79348a334c586b0/.github/workflows/build.yml)。
+应用源自 [Shizuku-Next 固定上游](https://github.com/rushiranpise/Shizuku-Next/tree/9ef95c86ee74e101bd44e688c7d606f6b64fc643)，按 [Apache-2.0](LICENSE) 许可。补丁结构参考 [LibreChat 补丁分支](https://github.com/Ricky-Hao/LibreChat/tree/061e22fef89260befa39f0e813f0b7e9f65ee846)，CI 签名接线参考 [sing-box](https://github.com/Ricky-Hao/sing-box/blob/678d3c3bdf163ad33209f990d79348a334c586b0/.github/workflows/build.yml)。
