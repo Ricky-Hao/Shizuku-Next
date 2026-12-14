@@ -3024,10 +3024,10 @@ index 0000000000000000000000000000000000000000..8f67dff38019b1f2fd884ee0b8d0c13d
 +}
 diff --git a/manager/src/main/java/moe/shizuku/manager/manage/HidingSettingsReader.kt b/manager/src/main/java/moe/shizuku/manager/manage/HidingSettingsReader.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..3046d3b5c11e9d29724a46460bbd777f45b07a48
+index 0000000000000000000000000000000000000000..9b6c6281ae5c40226e0dfd13527c2577c3d9e022
 --- /dev/null
 +++ b/manager/src/main/java/moe/shizuku/manager/manage/HidingSettingsReader.kt
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,210 @@
 +package moe.shizuku.manager.manage
 +
 +import android.os.Build
@@ -3141,12 +3141,37 @@ index 0000000000000000000000000000000000000000..3046d3b5c11e9d29724a46460bbd777f
 +private const val SECURE_HEADER = "SECURE SETTINGS (user 0)"
 +private val debugKeyByName = hidingDebugKeys.associateBy { it.name }
 +private val tableVersion = Regex("version: [0-9]+")
-+private val settingRow = Regex("""_id:[0-9]+ name:([^\s]+)(?: pkg:[^\s]+)? value:(.*)""")
++private val rowId = Regex("""^_id[ \t]*:[ \t]*[0-9]+(?=[ \t])""")
++private val rowField = Regex("""[ \t](name|value|_id)[ \t]*[:=]""")
++private val settingName = Regex("""[ \t]*(\S+)""")
++private val nameDelimiter = Regex("""[:=,;]""")
++private val debugRow = Regex("""_id:[0-9]+[ \t]+name:\S+(?:[ \t]+pkg:\S+)?[ \t]+value:(.*)""")
++private val sectionStart = Regex("""^(?:[A-Z]+[ \t]+SETTINGS\b|Historical operations|GENERATION REGISTRY|version:)""")
++private val partialRow = Regex("""^(?:name|id|pkg|value)[ \t]*[:=]""")
 +// Android's ICU regex engine requires escaping both literal braces.
 +private val debugValue = Regex("""(0|1|\{null\})(?: default:.* defaultSystemSet:(?:true|false))?(?: tag:.*)?(?: notPreservedInRestore)?""")
 +private val historicalRow = Regex("""(?:\S+ \S+|unknown) (?:update|delete|persist|initialize|reset)(?: .*)?""")
 +private val registryCapacity = Regex("Maximum number of backing stores:[0-9]+")
 +private val registrySize = Regex("Number of backing stores:[0-9]+")
++
++private fun invalidRow(): Nothing = throw HidingSettingsDumpException("invalid_global_row")
++
++// Stop inspecting unrelated records at the first value field. The value is free text and
++// can itself contain field names, newlines and even fragments of other records.
++private fun debugKeyForRow(line: String): SettingKey? {
++    val id = rowId.find(line) ?: invalidRow()
++    val field = rowField.find(line, id.range.last + 1) ?: invalidRow()
++    if (field.groupValues[1] != "name" || !field.value.endsWith(':')) invalidRow()
++    val name = settingName.matchAt(line, field.range.last + 1) ?: invalidRow()
++    val next = rowField.find(line, name.range.last + 1) ?: invalidRow()
++    if (next.groupValues[1] != "value" || !next.value.endsWith(':')) invalidRow()
++    val token = name.groupValues[1]
++    // Punctuation is legal in unrelated names. Reject a target joined to another field.
++    if (partialRow.containsMatchIn(token)) invalidRow()
++    val delimiter = nameDelimiter.find(token)
++    if (delimiter != null && token.take(delimiter.range.first) in debugKeyByName) invalidRow()
++    return debugKeyByName[token]
++}
 +
 +/** AOSP SettingsProvider prints optional history after the global table and then the secure table. */
 +internal fun parseHidingDebugSettings(dump: String): Map<SettingKey, String?> {
@@ -3172,9 +3197,11 @@ index 0000000000000000000000000000000000000000..3046d3b5c11e9d29724a46460bbd777f
 +        throw HidingSettingsDumpException("invalid_global_version")
 +    }
 +    val values = mutableMapOf<SettingKey, String?>()
++    var unrelated = false
 +    var separated = false
 +    var history = false
 +    for (line in table) {
++        val content = line.trimStart()
 +        when {
 +            // notPreservedInRestore rows also have a blank line, so require the next section.
 +            line.isEmpty() -> {
@@ -3182,6 +3209,7 @@ index 0000000000000000000000000000000000000000..3046d3b5c11e9d29724a46460bbd777f
 +                continue
 +            }
 +            line == SECURE_HEADER && separated -> {
++                if (values.isEmpty() && !unrelated) throw HidingSettingsDumpException("empty_global_table")
 +                val registry = table.asSequence().dropWhile { it != "GENERATION REGISTRY" }.drop(1).iterator()
 +                if (!dump.endsWith('\n') || !registry.hasNext() || !registryCapacity.matches(registry.next()) ||
 +                    !registry.hasNext() || !registrySize.matches(registry.next())) {
@@ -3191,16 +3219,20 @@ index 0000000000000000000000000000000000000000..3046d3b5c11e9d29724a46460bbd777f
 +            }
 +            line == "Historical operations" && separated && !history -> history = true
 +            history -> if (!historicalRow.matches(line)) throw HidingSettingsDumpException("invalid_global_history")
-+            else -> {
-+                val row = settingRow.matchEntire(line) ?: throw HidingSettingsDumpException("invalid_global_row")
-+                val key = debugKeyByName[row.groupValues[1]]
++            sectionStart.containsMatchIn(content) -> throw HidingSettingsDumpException("invalid_global_boundary")
++            content.startsWith("_id") -> {
++                val key = debugKeyForRow(content)
++                unrelated = key == null
 +                if (key != null) {
 +                    if (key in values) throw HidingSettingsDumpException("duplicate_setting_${key.name}")
-+                    val value = debugValue.matchEntire(row.groupValues[2])?.groupValues?.get(1)
++                    val tail = debugRow.matchEntire(content)?.groupValues?.get(1) ?: invalidRow()
++                    if (rowField.containsMatchIn(tail)) invalidRow()
++                    val value = debugValue.matchEntire(tail)?.groupValues?.get(1)
 +                        ?: throw HidingSettingsDumpException("invalid_value_${key.name}")
 +                    values[key] = value.takeUnless { it == "{null}" }
 +                }
 +            }
++            !unrelated || partialRow.containsMatchIn(content) -> invalidRow()
 +        }
 +        separated = false
 +    }
@@ -6471,10 +6503,10 @@ index 0000000000000000000000000000000000000000..ff5749b029cabb39adb65cfc06b82ff4
 +}
 diff --git a/manager/src/test/java/moe/shizuku/manager/manage/HidingSettingsReaderTest.kt b/manager/src/test/java/moe/shizuku/manager/manage/HidingSettingsReaderTest.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..ed98c25da17348abc2816672ea331162e6bddf41
+index 0000000000000000000000000000000000000000..ac1437d42016d94376a3a55a5fc3cbdf11012673
 --- /dev/null
 +++ b/manager/src/test/java/moe/shizuku/manager/manage/HidingSettingsReaderTest.kt
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,257 @@
 +package moe.shizuku.manager.manage
 +
 +import kotlinx.coroutines.runBlocking
@@ -6532,6 +6564,45 @@ index 0000000000000000000000000000000000000000..ed98c25da17348abc2816672ea331162
 +    }
 +
 +    @Test
++    fun ignoresMultilineUnrelatedValuesAroundDebugRows() {
++        val text = dump.replace("_id:2 ", "_id:7 name:fixture value:first\nsecond\n\nthird\n_id:2 ")
++            .replace("_id:4 ", "continued text mentioning name:adb_wifi_enabled value:0\n_id:4 ")
++            .replace("\n\nHistorical", "\n_id:8 name:other value:\nlast line\n\nHistorical")
++        assertEquals(mapOf(developer to "1", usb to "1", wireless to null), parseHidingDebugSettings(text))
++    }
++
++    @Test
++    fun ignoresUnrelatedMetadataAndSpacingWithoutReadingKeysFromValues() {
++        val text = dump.replace("_id:3 name:adb_enabled_extra pkg:android value:0", """
++            _id:3 name:adb_enabled_extra source:fixture pkg:android value:name:adb_enabled value:0
++              _id:7   name:other  pkg:android  value:description _id:8 name:adb_wifi_enabled value:1
++            _id:9 name:prefix_development_settings_enabled extra:field value:0
++            _id:10 name:fixture:option,other=detail value:1
++        """.trimIndent()).replace("value:{null} tag:fixture", "value:0")
++        assertEquals(mapOf(developer to "1", usb to "1", wireless to "0"), parseHidingDebugSettings(text))
++    }
++
++    private fun withGlobalRows(rows: String) = dump.substringBefore("_id:2 ") + rows +
++        "\n\nSECURE SETTINGS" + dump.substringAfter("SECURE SETTINGS")
++
++    @Test
++    fun confirmsMissingKeysOnlyFromACompleteTable() {
++        val text = withGlobalRows("_id:3 name:adb_enabled_extra value:adb_enabled\nmore text")
++        val snapshot = parseHidingDebugSettings(text)
++        assertEquals(keys.associateWith { null }, snapshot)
++        assertEquals(keys, snapshot.unconfirmed(keys.associateWith { "0" }))
++    }
++
++    @Test
++    fun acceptsAdditionalFieldsAroundUnrelatedNamesAndIgnoresOtherScopes() {
++        val rows = "_id: 7\tsource:test name: other flag:true value:SECURE SETTINGS (user 0)\n" +
++            "_id:8 name:adb_enabled_suffix value:name:adb_wifi_enabled value:1\n" +
++            "_id:9\tname:adb_enabled\tvalue:0"
++        val text = withGlobalRows(rows).replace("name:fixture/flag", "name:development_settings_enabled")
++        assertEquals(mapOf(developer to null, usb to "0", wireless to null), parseHidingDebugSettings(text))
++    }
++
++    @Test
 +    fun readsCompleteDebugValuesWithOptionalMetadata() {
 +        val cases = listOf(
 +            "0" to "0",
@@ -6570,6 +6641,65 @@ index 0000000000000000000000000000000000000000..ed98c25da17348abc2816672ea331162
 +            val error = runCatching { parseHidingDebugSettings(output) }.exceptionOrNull()
 +            assertEquals(reason, (error as? HidingSettingsDumpException)?.reason)
 +        }
++    }
++
++    @Test
++    fun malformedOrAmbiguousRowsCannotBecomeMissingKeysOrContinuations() {
++        val other = "_id:1 name:fixture value:first\ncontinued\n"
++        for (key in keys) {
++            val row = "_id:2 name:${key.name}"
++            for (bad in listOf(
++                "$row val=1", "$row", "$row extra:field value:1", "$row=1", "$row=1 value:0",
++                "_id:2 name: name:${key.name} value:0",
++                "_id:bad name:${key.name} value:1", "name:${key.name} value:1",
++                "_id:2 source:test name:${key.name} value:0", "_id:2 name: ${key.name} value:0",
++                "_id:2 value:text name:${key.name} value:0", "$row value:1 name:other value:0",
++                "_id:2 name:fixture name:${key.name} value:1",
++                "$row value:1 tag:fixture value:0", "$row value:0\ncontinued"
++            )) {
++                assertRejected("invalid_global_row", withGlobalRows(other + bad))
++            }
++            assertRejected("invalid_value_${key.name}", withGlobalRows(other + "$row value:2"))
++            assertRejected("duplicate_setting_${key.name}", withGlobalRows("$row value:{null}\n$other$row value:0"))
++        }
++    }
++
++    @Test
++    fun unrelatedRowsCannotConcealBrokenSectionsOrIncompleteDumps() {
++        val other = "_id:1 name:fixture value:first\ncontinued"
++        assertRejected("empty_global_table", withGlobalRows(""))
++        assertRejected("invalid_global_row", withGlobalRows("unknown text"))
++        assertRejected("invalid_global_row", withGlobalRows("_id:1 value:1"))
++        val sections = listOf(
++            "SECURE SETTINGS (user 0)", "GLOBAL SETTINGS (user 10)", "SYSTEM SETTINGS (user 0)",
++            "Historical operations", "GENERATION REGISTRY", "version: 236"
++        )
++        for (section in sections) {
++            assertRejected("invalid_global_boundary", withGlobalRows("$other\n$section"))
++        }
++        assertRejected("invalid_global_history", withGlobalRows("$other\n\nHistorical operations\ncontinued"))
++        assertRejected("incomplete_dump", withGlobalRows(other).dropLast(1))
++        assertRejected("incomplete_dump", withGlobalRows(other).substringBefore("GENERATION REGISTRY"))
++        assertRejected("incomplete_global_table", withGlobalRows(other).substringBefore("SECURE SETTINGS"))
++        assertRejected("dumpsys_denied", withGlobalRows("$other\nSecurity exception: denied"))
++        assertRejected("settings_dump_exception", withGlobalRows("$other\nException occurred while dumping:"))
++    }
++
++    private fun assertRejected(reason: String, text: String) {
++        val error = runCatching { parseHidingDebugSettings(text) }.exceptionOrNull()
++        assertEquals(reason, (error as? HidingSettingsDumpException)?.reason)
++    }
++
++    @Test
++    fun malformedTargetAfterUnrelatedValueFailsTheWholeRead() = runBlocking {
++        val text = withGlobalRows("_id:1 name:other value:first\ncontinued\n_id:2 name:adb_enabled val=1")
++        val settings = HidingSettingsReader(readProvider = { error("unexpected provider read") },
++            readDebugSnapshot = { parseHidingDebugSettings(text) })
++        val failures = mutableListOf<Pair<List<SettingKey>, String>>()
++        val result = settings.read(keys) { failed, reason -> failures += failed to reason }
++        assertEquals(listOf(keys to "invalid_global_row"), failures)
++        assertTrue(result.isEmpty())
++        assertEquals(keys, result.unconfirmed(keys.associateWith { null }))
 +    }
 +
 +    @Test
