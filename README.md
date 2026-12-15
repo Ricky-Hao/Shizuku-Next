@@ -1,6 +1,6 @@
 # Shizuku-Next 小米 15 补丁集
 
-`patches` 是 `Ricky-Hao/Shizuku-Next` 的补丁维护分支。应用源码由 [manifest.json](manifest.json) 指定的上游提交和有序标准 Git diff 生成。测试候选 `14.0.43-next.11` 固定到 `rushiranpise/Shizuku-Next:master` 的 `9ef95c86ee74e101bd44e688c7d606f6b64fc643`，其中 `api` 子模块固定为 `1b11e52a0fcb4371b724ba81cdb3e46e0d1921c1`。
+`patches` 是 `Ricky-Hao/Shizuku-Next` 的补丁维护分支。应用源码由 [manifest.json](manifest.json) 指定的上游提交和有序标准 Git diff 生成。`14.0.43-next.12` 固定到 `rushiranpise/Shizuku-Next:master` 的 `9ef95c86ee74e101bd44e688c7d606f6b64fc643`，其中 `api` 子模块固定为 `1b11e52a0fcb4371b724ba81cdb3e46e0d1921c1`。
 
 1. [Android 17 用户与应用枚举](patches/android17-enumeration/README.md)
 2. [隐藏会话与延迟退出](patches/hiding-restore-delay/README.md)
@@ -51,7 +51,15 @@ python3 tools/verify-abi.py ../shizuku-next-app/manager/build/outputs/apk/debug/
 
 ## 版本说明
 
-**`.11` 是多用户测试候选版。** `versionCode` 为 2222（`.10` 为 2221，`.9` 为 2220），包名沿用 `moe.shizuku.privileged.api`，仅含 `arm64-v8a` 原生库。覆盖安装 `.10` 正式版时，请先结束隐藏会话并确认设置已恢复，再使用 Actions 签名产物中的 `shizuku-v14.0.43-next.11-release.apk`。本地生成的 `shizuku-v14.0.43-next.11-debug.apk` 使用调试签名，无法覆盖正式版。请勿为安装调试包而卸载正式版，否则会丢失应用数据和恢复记录。
+**`.12` 增加「暂停隐藏」和「仅恢复设置」。** `versionCode` 为 2223，包名仍为 `moe.shizuku.privileged.api`，原生库仅含 `arm64-v8a`。从 [GitHub Release](https://github.com/Ricky-Hao/Shizuku-Next/releases/tag/v14.0.43-next.12) 下载 `shizuku-v14.0.43-next.12-release.apk`。从 `.11` 正式版升级前，建议先结束隐藏会话并确认设置已恢复，再覆盖安装。请勿为安装调试包而卸载正式版，否则会丢失应用数据和恢复记录。
+
+活动通知保留「结束隐藏会话」，另有「暂停隐藏」和「仅恢复设置」。暂停会尝试恢复设置，保留名单，直到手动继续。空闲监控也可以暂停。恢复受阻时，在隐藏设置中查看剩余项并重试。旧会话无法核实安装身份时请选择「仅恢复设置」。无障碍、VPN 和设备开关的恢复边界见[恢复说明](patches/hiding-restore-delay/README.md)。
+
+可分别选择「共享隐藏会话」和「退出时关闭会话应用」。关闭应用可能丢失未保存的内容。自用版两项默认开启，延迟 60 秒。单独使用通用隐藏补丁时两项默认关闭，延迟 10 秒。延迟可设 0–3600 秒，0 立即恢复。旧版显式设置优先。通知显示、真实设置回写、安装升级和多用户行为仍待设备验证。
+
+### 历史版本
+
+`.11`（2222）引入多用户会话，`.10` 为 2221，`.9` 为 2220。下列说明记录当时行为，暂停、退出和读回以 `.12` 的恢复说明为准。
 
 隐藏名单按 Android 用户区分同包副本。可按资料筛选，搜索 `u10:` 可查用户 10。设备开关和私人 DNS 共用首次原值，无障碍与 VPN 按用户恢复。跨资料会话需要已授权的 Shizuku 和可观测的前台，切换用户、暂停资料或连接中断时可能需要返回原用户、解锁并重试。具体限制和实机步骤见[多用户与工作资料](patches/hiding-restore-delay/README.md#多用户与工作资料)。
 
@@ -59,7 +67,7 @@ python3 tools/verify-abi.py ../shizuku-next-app/manager/build/outputs/apk/debug/
 
 **`.9` 调整了隐藏会话和退出流程。** 首次进入会话时保存三个调试开关的原值，Android 17 受限键由已授权的 Shizuku 按键读取。会话内依据本地写入结果与记录判断状态，停止成员后恢复并按键校验。读取限制、断线处理和设备待验项见[隐藏会话补丁说明](patches/hiding-restore-delay/README.md#三个调试开关)。
 
-普通启动、配对、网络等待、重试、取消与状态机均使用固定上游原文。退出需要服务且断开时，Hiding 请求正常启动并继续监测。`SYSTEM` 模式需先有可用服务。确认所有资料的会话成员全部停止后才恢复设置。取消自动退出会保留会话，上游启动任务及其可选设置仍按原策略运行。详见[正常启动与退出协调](patches/hiding-restore-delay/README.md#正常启动与退出协调)。
+`.9` 恢复使用上游普通启动、配对、网络等待、重试和取消。退出需要服务且断开时，Hiding 请求正常启动并继续监测。`SYSTEM` 模式需先有可用服务。详见[正常启动与退出协调](patches/hiding-restore-delay/README.md#正常启动与退出协调)。
 
 原值、已加入的成员和失败记录保留供重试。意外中断后不重演启动或退出步骤，旧记录支持手动恢复。从 `.8` 升级前，建议先结束当前会话并确认设置已经恢复。
 

@@ -1,5 +1,5 @@
 diff --git a/build.gradle b/build.gradle
-index c2ac05055bcbd48bb77e82dfd49bb317bd01f926..4ff287cd481afc93bc95c2669a14925419f30690 100644
+index c2ac05055bcbd48bb77e82dfd49bb317bd01f926..e29ff502d45e87b577d318f748a7881e0ca70cf2 100644
 --- a/build.gradle
 +++ b/build.gradle
 @@ -17,6 +17,9 @@ subprojects { subproject ->
@@ -12,7 +12,7 @@ index c2ac05055bcbd48bb77e82dfd49bb317bd01f926..4ff287cd481afc93bc95c2669a149254
              }
              compileOptions {
                  sourceCompatibility = JavaVersion.VERSION_21
-@@ -26,10 +29,9 @@ subprojects { subproject ->
+@@ -26,10 +29,10 @@ subprojects { subproject ->
      }
  }
  
@@ -22,6 +22,7 @@ index c2ac05055bcbd48bb77e82dfd49bb317bd01f926..4ff287cd481afc93bc95c2669a149254
  ext {
 -    versionCode = gitCommitCount
 -    versionName = "${baseVersionName}${if (isBeta) "-beta" else ""}-next"
-+    versionCode = 2222
-+    versionName = "${baseVersionName}${if (isBeta) "-beta" else ""}-next.11"
++    hidingSharedDefaults = true
++    versionCode = 2223
++    versionName = "${baseVersionName}${if (isBeta) "-beta" else ""}-next.12"
  }
