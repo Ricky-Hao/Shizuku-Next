@@ -1,9 +1,10 @@
 # Shizuku-Next 小米 15 补丁集
 
-`patches` 是 `Ricky-Hao/Shizuku-Next` 的补丁维护分支。应用源码由 [manifest.json](manifest.json) 指定的上游提交和有序标准 Git diff 生成。`14.0.43-next.10` 固定到 `rushiranpise/Shizuku-Next:master` 的 `9ef95c86ee74e101bd44e688c7d606f6b64fc643`，其中 `api` 子模块固定为 `1b11e52a0fcb4371b724ba81cdb3e46e0d1921c1`。
+`patches` 是 `Ricky-Hao/Shizuku-Next` 的补丁维护分支。应用源码由 [manifest.json](manifest.json) 指定的上游提交和有序标准 Git diff 生成。测试候选 `14.0.43-next.11` 固定到 `rushiranpise/Shizuku-Next:master` 的 `9ef95c86ee74e101bd44e688c7d606f6b64fc643`，其中 `api` 子模块固定为 `1b11e52a0fcb4371b724ba81cdb3e46e0d1921c1`。
 
-1. [隐藏会话与延迟退出](patches/hiding-restore-delay/README.md)
-2. [小米 15 arm64-v8a 构建](patches/xiaomi15-arm64/README.md)
+1. [Android 17 用户与应用枚举](patches/android17-enumeration/README.md)
+2. [隐藏会话与延迟退出](patches/hiding-restore-delay/README.md)
+3. [小米 15 arm64-v8a 构建](patches/xiaomi15-arm64/README.md)
 
 ## 重放和验证
 
@@ -50,13 +51,15 @@ python3 tools/verify-abi.py ../shizuku-next-app/manager/build/outputs/apk/debug/
 
 ## 版本说明
 
-`14.0.43-next.10` 的 `versionCode` 为 2221（`.9` 为 2220），release 文件名为 `shizuku-v14.0.43-next.10-release.apk`，仅包含 `arm64-v8a` 原生库。打包追溯使用 artifact 的补丁提交 SHA。下次发布时，在补丁中提高 `versionCode` 并同已发版本核对。
+**`.11` 是多用户测试候选版。** `versionCode` 为 2222（`.10` 为 2221，`.9` 为 2220），包名沿用 `moe.shizuku.privileged.api`，仅含 `arm64-v8a` 原生库。覆盖安装 `.10` 正式版时，请先结束隐藏会话并确认设置已恢复，再使用 Actions 签名产物中的 `shizuku-v14.0.43-next.11-release.apk`。本地生成的 `shizuku-v14.0.43-next.11-debug.apk` 使用调试签名，无法覆盖正式版。请勿为安装调试包而卸载正式版，否则会丢失应用数据和恢复记录。
+
+隐藏名单按 Android 用户区分同包副本。可按资料筛选，搜索 `u10:` 可查用户 10。设备开关和私人 DNS 共用首次原值，无障碍与 VPN 按用户恢复。跨资料会话需要已授权的 Shizuku 和可观测的前台，切换用户、暂停资料或连接中断时可能需要返回原用户、解锁并重试。具体限制和实机步骤见[多用户与工作资料](patches/hiding-restore-delay/README.md#多用户与工作资料)。
 
 **`.10` 提前停止隐藏会话成员。** 从通知或设置页结束、自动倒计时到期时，Binder 和 Shell 可用就批量停止当前用户已加入的应用。普通启动仍在收尾时，保留会话，等启动不再忙碌并复核停止状态后恢复设置。等待中的退出在 Binder 到达时立即复查，保留 1.2 秒监控兜底。此次优化针对退出到成员停止的等待，启动和完整恢复耗时仍需实测。见[退出时序与复测](patches/hiding-restore-delay/README.md#退出时序与复测)。
 
 **`.9` 调整了隐藏会话和退出流程。** 首次进入会话时保存三个调试开关的原值，Android 17 受限键由已授权的 Shizuku 按键读取。会话内依据本地写入结果与记录判断状态，停止成员后恢复并按键校验。读取限制、断线处理和设备待验项见[隐藏会话补丁说明](patches/hiding-restore-delay/README.md#三个调试开关)。
 
-普通启动、配对、网络等待、重试、取消与状态机均使用固定上游原文。退出需要服务且断开时，Hiding 请求正常启动并继续监测。`SYSTEM` 模式需先有可用服务。确认本用户的会话成员全部停止后才恢复设置。取消自动退出会保留会话，上游启动任务及其可选设置仍按原策略运行。详见[正常启动与退出协调](patches/hiding-restore-delay/README.md#正常启动与退出协调)。
+普通启动、配对、网络等待、重试、取消与状态机均使用固定上游原文。退出需要服务且断开时，Hiding 请求正常启动并继续监测。`SYSTEM` 模式需先有可用服务。确认所有资料的会话成员全部停止后才恢复设置。取消自动退出会保留会话，上游启动任务及其可选设置仍按原策略运行。详见[正常启动与退出协调](patches/hiding-restore-delay/README.md#正常启动与退出协调)。
 
 原值、已加入的成员和失败记录保留供重试。意外中断后不重演启动或退出步骤，旧记录支持手动恢复。从 `.8` 升级前，建议先结束当前会话并确认设置已经恢复。
 

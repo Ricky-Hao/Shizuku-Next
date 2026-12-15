@@ -1,0 +1,307 @@
+diff --git a/manager/src/main/java/moe/shizuku/manager/utils/ShizukuSystemApis.kt b/manager/src/main/java/moe/shizuku/manager/utils/ShizukuSystemApis.kt
+index 1509df742d7b6043e2edd965937369c6fbd85e02..16e79a347270d204f191ff531dc4e221de14bc6f 100644
+--- a/manager/src/main/java/moe/shizuku/manager/utils/ShizukuSystemApis.kt
++++ b/manager/src/main/java/moe/shizuku/manager/utils/ShizukuSystemApis.kt
+@@ -3,12 +3,15 @@ package moe.shizuku.manager.utils
+ import android.content.pm.PackageInfo
+ import android.content.pm.PackageManager
+ import android.os.RemoteException
++import android.os.SystemClock
+ import rikka.hidden.compat.PackageManagerApis
+ import rikka.hidden.compat.PermissionManagerApis
+ import rikka.hidden.compat.UserManagerApis
+ import rikka.hidden.compat.util.SystemServiceBinder
+ import rikka.shizuku.ShizukuBinderWrapper
++import rikka.shizuku.SystemServiceHelper
+ import rikka.shizuku.server.util.InstalledPackagesCompat
++import rikka.shizuku.server.util.UsersCompat
+ 
+ object ShizukuSystemApis {
+ 
+@@ -24,45 +27,45 @@ object ShizukuSystemApis {
+     /** How long the user list is trusted before the platform is asked again. */
+     private const val USERS_TTL_MS = 30_000L
+ 
+-    /** The platform's user list, or null when the shell could not answer. */
++    /**
++     * The platform's user list, or null when the shell could not answer.
++     *
++     * Not through `UserManagerApis`, which knows one form of the call and fails on Android 17,
++     * where it has another: a work profile was then missing from every list.
++     */
+     private fun readUsers(): List<UserInfoCompat>? {
+-        if (!ShizukuStateMachine.isRunning()) {
+-            return arrayListOf(UserInfoCompat(UserHandleCompat.myUserId(), "Owner"))
+-        }
++        if (!ShizukuStateMachine.isRunning()) return null
+         return runCatching {
+-            UserManagerApis.getUsers(true, true, true).map { UserInfoCompat(it.id, it.name) }
++            UsersCompat.getUsersFromService(
++                ShizukuBinderWrapper(SystemServiceHelper.getSystemService("user"))
++            ).map { UserInfoCompat(it.id, it.name) }.also { check(it.isNotEmpty()) { "No users" } }
++        }.onFailure {
++            Diag.warn("ShizukuSystemApis", "The shell could not list the users", it)
+         }.getOrNull()
+     }
+ 
+     fun getUsers(useCache: Boolean = true): List<UserInfoCompat> {
+         synchronized(users) {
+-            val stale = System.currentTimeMillis() - usersAt > USERS_TTL_MS
++            val stale = SystemClock.elapsedRealtime() - usersAt > USERS_TTL_MS
+             if (!useCache || users.isEmpty() || stale) {
+-                val fresh = readUsers()
+-                if (fresh != null) {
++                // A failed refresh is not allowed to replace the cache, or a work profile that was
++                // just created would vanish from every list.
++                readUsers()?.let { fresh ->
+                     users.clear()
+                     users.addAll(fresh)
+-                    usersAt = System.currentTimeMillis()
+-                } else if (users.isEmpty()) {
+-                    // Nothing cached and no shell: the current user is the only safe answer.
+-                    // A failed refresh with a cache is not allowed to replace it, or a work
+-                    // profile that was just created would vanish from every list.
+-                    users.add(UserInfoCompat(UserHandleCompat.myUserId(), "Owner"))
+-                    usersAt = System.currentTimeMillis()
++                    usersAt = SystemClock.elapsedRealtime()
+                 }
+             }
+-            return users
++            if (users.isEmpty()) {
++                // Nothing cached and no shell: the current user is the only safe answer, and not
++                // one to remember.
++                return listOf(UserInfoCompat(UserHandleCompat.myUserId(), "Owner"))
++            }
++            return users.toList()
+         }
+     }
+ 
+-    fun getUsersOrNull(): List<UserInfoCompat>? {
+-        if (!ShizukuStateMachine.isRunning()) return null
+-        return runCatching {
+-            UserManagerApis.getUsers(true, true, true).map { ui ->
+-                UserInfoCompat(ui.id, ui.name)
+-            }
+-        }.getOrNull()
+-    }
++    fun getUsersOrNull(): List<UserInfoCompat>? = readUsers()
+ 
+     fun getUserInfo(userId: Int): UserInfoCompat {
+         return getUsers(useCache = true).firstOrNull { it.id == userId } ?: UserInfoCompat(
+@@ -107,20 +110,21 @@ object ShizukuSystemApis {
+      * this app it is the app's own, and filtered - which is how a list of what is installed came
+      * back missing 39 user apps while being able to explain none of them.
+      *
+-     * `PackageManagerApis` always goes through the service this object wrapped in `init`, so the
+-     * answer is the shell's whichever process is asking.
++     * Asked of the service itself, wrapped to go through Shizuku, so the answer is the shell's whichever
++     * process is asking.
+      */
+     fun getInstalledPackagesAsShell(flags: Long, userId: Int): List<PackageInfo> {
+-        if (!ShizukuStateMachine.isRunning()) return emptyList()
+-        return runCatching {
+-            PackageManagerApis.getInstalledPackagesNoThrow(flags, userId)
+-        }.getOrElse { emptyList() }
++        return getInstalledPackagesAsShellOrNull(flags, userId).orEmpty()
+     }
+ 
+     fun getInstalledPackagesAsShellOrNull(flags: Long, userId: Int): List<PackageInfo>? {
+         if (!ShizukuStateMachine.isRunning()) return null
+         return runCatching {
+-            PackageManagerApis.getInstalledPackages(flags, userId)?.list
++            InstalledPackagesCompat.getInstalledPackagesFromService(
++                ShizukuBinderWrapper(SystemServiceHelper.getSystemService("package")), flags, userId
++            )
++        }.onFailure {
++            Diag.warn("ShizukuSystemApis", "The shell could not list the packages of user $userId", it)
+         }.getOrNull()
+     }
+ 
+@@ -138,6 +142,10 @@ object ShizukuSystemApis {
+         }.getOrNull()
+     }
+ 
++    // Initialize the binder wrapper here even when a caller has a live Binder before RUNNING.
++    internal fun packageInfoFromBinder(packageName: String, flags: Long, userId: Int): PackageInfo? =
++        PackageManagerApis.getPackageInfo(packageName, flags, userId)
++
+     fun queryPackageInfoAsShell(
+         packageName: String,
+         flags: Long,
+@@ -147,7 +155,7 @@ object ShizukuSystemApis {
+             return Result.failure(IllegalStateException("Shizuku is not running"))
+         }
+         return runCatching {
+-            PackageManagerApis.getPackageInfo(packageName, flags, userId)
++            packageInfoFromBinder(packageName, flags, userId)
+         }
+     }
+ 
+diff --git a/server/src/main/java/rikka/shizuku/server/util/InstalledPackagesCompat.java b/server/src/main/java/rikka/shizuku/server/util/InstalledPackagesCompat.java
+index 87107fca2203f9f2eaeeca0ae3713ad8aadee4f1..d581f58df7e118735e7b47283b72b99029c89114 100644
+--- a/server/src/main/java/rikka/shizuku/server/util/InstalledPackagesCompat.java
++++ b/server/src/main/java/rikka/shizuku/server/util/InstalledPackagesCompat.java
+@@ -2,6 +2,7 @@ package rikka.shizuku.server.util;
+ 
+ import android.content.pm.PackageInfo;
+ import android.os.Build;
++import android.os.IBinder;
+ import android.util.Log;
+ 
+ import java.lang.reflect.InvocationTargetException;
+@@ -46,17 +47,30 @@ public final class InstalledPackagesCompat {
+             } catch (Exception e) {
+                 Log.d(TAG, "getInstalledPackagesAsUser failed, falling back to hidden API", e);
+             }
+-            return viaHiddenService(flags, userId);
++            return viaHiddenService(getPackageManager(), flags, userId);
+         }
+ 
+         try {
+-            return viaHiddenService(flags, userId);
++            return viaHiddenService(getPackageManager(), flags, userId);
+         } catch (Exception e) {
+             Log.d(TAG, "the package manager service would not list packages, trying a system context", e);
+         }
+         return viaPackageManagerObject(getSystemContextPackageManager(), flags, userId);
+     }
+ 
++    /**
++     * The same list asked of {@code packageService} only, the binder of the package manager service, and
++     * never of this process' own package manager. In an app that passes one wrapped to go through
++     * Shizuku, that is the difference between what the shell sees and what the app may see.
++     *
++     * Android 17 changed the return type of the service method, so a call compiled against the
++     * older one does not link there. Read by reflection, either type will do.
++     */
++    public static List<PackageInfo> getInstalledPackagesFromService(
++            IBinder packageService, long flags, int userId) throws ReflectiveOperationException {
++        return viaHiddenService(packageManagerOf(packageService), flags, userId);
++    }
++
+     @SuppressWarnings("unchecked")
+     private static List<PackageInfo> viaPackageManagerObject(Object packageManager, long flags, int userId)
+             throws ReflectiveOperationException {
+@@ -66,8 +80,8 @@ public final class InstalledPackagesCompat {
+     }
+ 
+     @SuppressWarnings("unchecked")
+-    private static List<PackageInfo> viaHiddenService(long flags, int userId) throws ReflectiveOperationException {
+-        Object packageManager = getPackageManager();
++    private static List<PackageInfo> viaHiddenService(Object packageManager, long flags, int userId)
++            throws ReflectiveOperationException {
+         Class<?> owner = packageManagerInterface(packageManager);
+         Method method;
+         Object result;
+@@ -109,12 +123,18 @@ public final class InstalledPackagesCompat {
+         return packageManager.getClass();
+     }
+ 
++    /** By the platform's own names: those of a library in this APK are renamed in a release. */
+     private static Object getPackageManager() throws ReflectiveOperationException {
+-        Class<?> servicesClass = Class.forName("rikka.hidden.compat.Services");
+-        var field = servicesClass.getDeclaredField("packageManager");
+-        field.setAccessible(true);
+-        Object service = field.get(null);
+-        return service.getClass().getMethod("get").invoke(service);
++        return packageManagerOf((IBinder) Class.forName("android.os.ServiceManager")
++                .getMethod("getService", String.class).invoke(null, "package"));
++    }
++
++    private static Object packageManagerOf(IBinder service) throws ReflectiveOperationException {
++        if (service == null) {
++            throw new IllegalStateException("The package manager service is not there");
++        }
++        return Class.forName("android.content.pm.IPackageManager$Stub")
++                .getMethod("asInterface", IBinder.class).invoke(null, service);
+     }
+ 
+     /** The package manager of the Application this process has, or null when it has none. */
+diff --git a/server/src/main/java/rikka/shizuku/server/util/UsersCompat.java b/server/src/main/java/rikka/shizuku/server/util/UsersCompat.java
+index f564676202551234e7432a917a381007479001f4..be91c7cc13a97baeebe389e12b2fe72336187d7b 100644
+--- a/server/src/main/java/rikka/shizuku/server/util/UsersCompat.java
++++ b/server/src/main/java/rikka/shizuku/server/util/UsersCompat.java
+@@ -86,32 +86,51 @@ public final class UsersCompat {
+             return Collections.singletonList(0);
+         }
+ 
++        Set<Integer> ids = new LinkedHashSet<>();
++        for (UserInfo user : usersOf(um)) {
++            ids.add(user.id);
++        }
++        if (!ids.isEmpty()) {
++            Log.i(TAG, "users on this device: " + ids);
++            return ids;
++        }
++
++        ServerLog.mark("could not read the users of this device: no getUsers signature accepted "
++                + "the call, so apps belonging to any user other than the primary are not listed");
++        return Collections.singletonList(0);
++    }
++
++    /**
++     * The users as {@code userService} reports them, the binder of the user manager service, or an
++     * empty list when it answers none of the known shapes.
++     *
++     * For the app, which passes a binder that goes through Shizuku: only the shell may list users.
++     */
++    public static List<UserInfo> getUsersFromService(IBinder userService)
++            throws ReflectiveOperationException {
++        Object um = Class.forName("android.os.IUserManager$Stub")
++                .getDeclaredMethod("asInterface", IBinder.class).invoke(null, userService);
++        return um == null ? Collections.emptyList() : usersOf(um);
++    }
++
++    private static List<UserInfo> usersOf(Object um) {
+         for (Method method : overloads(um, "getUsers")) {
+             Invocation outcome = invokeFirst(method, um, THREE_BOOLEANS, ONE_BOOLEAN);
+-            if (!outcome.ran) {
++            if (!outcome.ran || !(outcome.result instanceof List)) {
+                 continue;
+             }
+ 
+-            List<?> users = outcome.result instanceof List
+-                    ? (List<?>) outcome.result
+-                    : Collections.emptyList();
+-
+-            Set<Integer> ids = new LinkedHashSet<>();
+-            for (Object user : users) {
++            List<UserInfo> users = new ArrayList<>();
++            for (Object user : (List<?>) outcome.result) {
+                 if (user instanceof UserInfo) {
+-                    ids.add(((UserInfo) user).id);
++                    users.add((UserInfo) user);
+                 }
+             }
+-
+-            if (!ids.isEmpty()) {
+-                Log.i(TAG, "users on this device: " + ids);
+-                return ids;
++            if (!users.isEmpty()) {
++                return users;
+             }
+         }
+-
+-        ServerLog.mark("could not read the users of this device: no getUsers signature accepted "
+-                + "the call, so apps belonging to any user other than the primary are not listed");
+-        return Collections.singletonList(0);
++        return Collections.emptyList();
+     }
+ 
+     /**
+@@ -156,7 +175,14 @@ public final class UsersCompat {
+     /** Every overload of [name], whatever its parameters: the shapes are tried, not guessed. */
+     private static List<Method> overloads(Object target, String name) {
+         List<Method> found = new ArrayList<>();
+-        for (Method method : target.getClass().getMethods()) {
++        // IUserManager.Stub.Proxy can be private even though its interface is public.
++        Class<?> owner = target.getClass();
++        try {
++            Class<?> iface = Class.forName("android.os.IUserManager");
++            if (iface.isInstance(target)) owner = iface;
++        } catch (ClassNotFoundException ignored) {
++        }
++        for (Method method : owner.getMethods()) {
+             if (name.equals(method.getName())) {
+                 found.add(method);
+             }

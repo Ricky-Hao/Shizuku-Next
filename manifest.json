@@ -3,6 +3,7 @@
   "base": "9ef95c86ee74e101bd44e688c7d606f6b64fc643",
   "api": "1b11e52a0fcb4371b724ba81cdb3e46e0d1921c1",
   "patches": [
+    "patches/android17-enumeration/changes.patch",
     "patches/hiding-restore-delay/changes.patch",
     "patches/xiaomi15-arm64/changes.patch"
   ]
