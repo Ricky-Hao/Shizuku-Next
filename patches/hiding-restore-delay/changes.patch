@@ -23,10 +23,10 @@ index 441bf9e10571756fb958db9b048bd62f34f6c7f7..cbfe7d4c05ed1c941e5198df5e7327cf
          val pinned = AccessibilityKeepAlive.pinned(context)
          if (pinned.isEmpty()) return false
 diff --git a/manager/src/main/java/moe/shizuku/manager/manage/Hiding.kt b/manager/src/main/java/moe/shizuku/manager/manage/Hiding.kt
-index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f8b922d16 100644
+index 0e65d76cf651c832770d299c0c949691afd3179b..aaa3a52460dd8381df5d47a38cc721c6d5d03445 100644
 --- a/manager/src/main/java/moe/shizuku/manager/manage/Hiding.kt
 +++ b/manager/src/main/java/moe/shizuku/manager/manage/Hiding.kt
-@@ -1,884 +1,276 @@
+@@ -1,884 +1,278 @@
  package moe.shizuku.manager.manage
  
  import android.app.ActivityManager
@@ -58,7 +58,9 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 +import kotlinx.coroutines.CancellationException
 +import kotlinx.coroutines.Dispatchers
 +import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.currentCoroutineContext
 +import kotlinx.coroutines.delay
++import kotlinx.coroutines.ensureActive
 +import kotlinx.coroutines.flow.first
 +import kotlinx.coroutines.sync.Mutex
 +import kotlinx.coroutines.sync.withLock
@@ -316,9 +318,9 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 +    // Excludes the watchdog shortcut and boot reapply while changing session settings.
 +    internal val transportLock = Mutex()
 +    @Volatile private var changingSettings = false
-+    private class ServerWait(var manual: Boolean, val since: Long)
-+    @Volatile private var waiting: ServerWait? = null
-+    internal fun waitingForServer() = waiting != null
++    private val exits = HidingExitGate(sessionLock, ::exitLocked)
++    internal val waiting get() = exits.current
++    internal fun waitingForServer() = waiting?.allowStart == true
 +    private val exitDelay = HidingExitDelay()
 +    private val managerStops = ManagerStops()
 +    private val openings = mutableMapOf<String, Long>()
@@ -583,19 +585,13 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -    fun restoreDelaySeconds(): Int = RestoreDelay.seconds(
 -        ShizukuSettings.getPreferences().getInt(PREF_RESTORE_DELAY, RestoreDelay.DEFAULT_SECONDS)
 -    )
-+    fun setExitDelaySeconds(seconds: Int): Boolean = seconds in exitDelayRange &&
-+        prefs.edit().putInt(EXIT_DELAY, seconds).commit()
- 
+-
 -    fun setRestoreDelaySeconds(seconds: Int) {
 -        ShizukuSettings.getPreferences().edit()
 -            .putInt(PREF_RESTORE_DELAY, RestoreDelay.seconds(seconds)).apply()
-+    fun setOnList(signal: Signal, packageName: String, listed: Boolean): Boolean {
-+        if (!hidingPackageName.matches(packageName)) return false
-+        val apps = strings(APPS + signal.name)
-+        prefs.edit().putStringSet(APPS + signal.name, if (listed) apps + packageName else apps - packageName)
-+            .apply()
-+        return (packageName in appsFor(signal)) == listed
-     }
+-    }
++    fun setExitDelaySeconds(seconds: Int): Boolean = seconds in exitDelayRange &&
++        prefs.edit().putInt(EXIT_DELAY, seconds).commit()
  
 -    // ---- the rule ----------------------------------------------------------------
 -
@@ -623,12 +619,7 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -                Process.myUid(),
 -                ShizukuApplication.application.packageName
 -            )
-+    private fun rules(packageName: String): List<Signal> = Signal.entries.filter { signal ->
-+        isSignalEnabled(signal) && packageName in appsFor(signal) && when (signal) {
-+            Signal.WIRELESS_DEBUGGING -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-+            Signal.PRIVATE_DNS -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
-+            else -> true
-         }
+-        }
 -        mode == AppOpsManager.MODE_ALLOWED
 -    }.getOrDefault(false)
 -
@@ -659,6 +650,12 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -        // that profile can be in front while the events name nothing, so the shell is asked:
 -        // its line names both the package and the user. A failed read falls back to the events.
 -        return foregroundFromShell() ?: foregroundFromUsage(onUnavailable)
++    fun setOnList(signal: Signal, packageName: String, listed: Boolean): Boolean {
++        if (!hidingPackageName.matches(packageName)) return false
++        val apps = strings(APPS + signal.name)
++        prefs.edit().putStringSet(APPS + signal.name, if (listed) apps + packageName else apps - packageName)
++            .apply()
++        return (packageName in appsFor(signal)) == listed
      }
  
 -    /** Whether another Android user, such as a work profile, holds apps. */
@@ -667,8 +664,7 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -
 -    /** The Android user of the app in front, as far as the last read could tell. */
 -    fun foregroundUser(): Int = cachedForegroundUser ?: UserHandleCompat.myUserId()
-+    fun hasLaunchRules(packageName: String): Boolean = rules(packageName).isNotEmpty()
- 
+-
 -    /**
 -     * The activity last resumed and not paused since, as far as the usage events say.
 -     *
@@ -718,11 +714,12 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -            }
 -
 -            else -> top
--        }
-+    private fun hasRecord(signal: Signal) = if (signal == Signal.VPN) {
-+        prefs.contains(VPN_CLIENT)
-+    } else {
-+        strings(ORIGINALS + signal.name).isNotEmpty() || signal.keys.any { it.id in strings(LEGACY_KEYS) }
++    private fun rules(packageName: String): List<Signal> = Signal.entries.filter { signal ->
++        isSignalEnabled(signal) && packageName in appsFor(signal) && when (signal) {
++            Signal.WIRELESS_DEBUGGING -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
++            Signal.PRIVATE_DNS -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
++            else -> true
+         }
      }
  
 -    /**
@@ -763,7 +760,8 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -        val since = if (settledUntil == 0L) now - FIRST_LOOK_BACK_MILLIS else settledUntil
 -        val events = runCatching { manager.queryEvents(since, now) }.getOrNull()
 -            ?: return onUnavailable(cachedForeground)
--
++    fun hasLaunchRules(packageName: String): Boolean = rules(packageName).isNotEmpty()
+ 
 -        val settleBefore = now - EVENT_SETTLE_MILLIS
 -        val event = UsageEvents.Event()
 -        var top = settledTop
@@ -786,8 +784,12 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -        cachedForegroundUser = UserHandleCompat.myUserId()
 -        foregroundResumedAt = top?.resumedAt?.takeIf { it > 0L }
 -        return cachedForeground
--    }
--
++    private fun hasRecord(signal: Signal) = if (signal == Signal.VPN) {
++        prefs.contains(VPN_CLIENT)
++    } else {
++        strings(ORIGINALS + signal.name).isNotEmpty() || signal.keys.any { it.id in strings(LEGACY_KEYS) }
+     }
+ 
 -    /**
 -     * The same question asked of the shell, for a device with no usage access.
 -     *
@@ -813,10 +815,7 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
      }
  
 -    private const val FIRST_LOOK_BACK_MILLIS = 10 * 60 * 1000L
-+    private fun hasPendingEntry() = strings(ATTEMPT).isNotEmpty() || prefs.contains(PENDING_PACKAGE) ||
-+        prefs.contains(PENDING_SINCE) || strings(PENDING_KEYS).isNotEmpty()
-+    private fun hasInterruptedExit() = prefs.getBoolean(EXITING, false) || strings(TEMPORARY).isNotEmpty()
- 
+-
 -    private val FOREGROUND = Regex("""\bu\d+\s+([A-Za-z0-9_.]+)/""")
 -    private val FOREGROUND_USER = Regex("""\bu(\d+)\s+""")
 -
@@ -937,7 +936,10 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -                putBack(signal)
 -            }
 -        }
--
++    private fun hasPendingEntry() = strings(ATTEMPT).isNotEmpty() || prefs.contains(PENDING_PACKAGE) ||
++        prefs.contains(PENDING_SINCE) || strings(PENDING_KEYS).isNotEmpty()
++    private fun hasInterruptedExit() = prefs.getBoolean(EXITING, false) || strings(TEMPORARY).isNotEmpty()
+ 
 -        // VPN-only rules have no setting write to start the user-close interval.
 -        if (Signal.VPN in applied) rememberHiddenSince()
 -        restoreDelay.record(hidingFor, applied)
@@ -957,7 +959,7 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -        val userId = FirewallKey.userIdOf(key)
 -        return appliesTo(signal, key) && hasRecord(signal, userId) && isHidden(signal, userId)
 -    }
-+    internal fun needsRecoveryBeforeEntry() = waitingForServer() || failure() != null || hasPendingEntry() || hasInterruptedExit() ||
++    internal fun needsRecoveryBeforeEntry() = waiting != null || failure() != null || hasPendingEntry() || hasInterruptedExit() ||
 +        if (hasSessionMembers()) unknownLegacyKeys().isNotEmpty() else Signal.entries.any(::hasRecord)
  
 -    internal fun waitingToRestore(): Boolean = restoreDelay.waiting
@@ -1118,7 +1120,7 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
      internal fun carriesSignal(signal: Signal, method: Int, transport: Int): Boolean {
          if (signal != Signal.USB_DEBUGGING && signal != Signal.WIRELESS_DEBUGGING) return false
          if (method != ShizukuSettings.StartMethod.USB &&
-@@ -918,858 +310,760 @@ object Hiding {
+@@ -918,858 +312,803 @@ object Hiding {
          return if (running >= 0) running else ShizukuSettings.getStartMethod()
      }
  
@@ -1258,6 +1260,16 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -            return runCatching { ShizukuApplication.appContext.startActivity(intent) }
 -                .onFailure { Diag.warn(TAG, "could not open $packageName", it) }
 -                .isSuccess
+-        }
+-
+-        val component = resolveComponent(packageName, userId)
+-        val command = if (component != null) {
+-            "am start --user $userId -n $component"
+-        } else {
+-            // No component named: let am resolve the launcher activity itself. `-p` is the
+-            // package filter, and this form is the one am documents.
+-            "am start --user $userId -a android.intent.action.MAIN " +
+-                "-c android.intent.category.LAUNCHER -p $packageName"
 +    private fun put(key: SettingKey, value: String?, failureStage: String): Boolean {
 +        val reason = try {
 +            val written = if (key.namespace == "global") Settings.Global.putString(app.contentResolver, key.name, value)
@@ -1267,18 +1279,51 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 +        } catch (e: RuntimeException) {
 +            "write_${e.javaClass.simpleName}"
          }
+-        // `set -e` keeps the marker off a start that failed, and am prints Error on the ones
+-        // it answers anyway.
+-        val out = runShellCommand("set -e; $command; echo hiding-opened") ?: return false
+-        return out.contains("hiding-opened") && !out.contains("Error")
 +        logSettingsFailure(failureStage, listOf(key), reason)
 +        return false
-+    }
+     }
  
--        val component = resolveComponent(packageName, userId)
--        val command = if (component != null) {
--            "am start --user $userId -n $component"
--        } else {
--            // No component named: let am resolve the launcher activity itself. `-p` is the
--            // package filter, and this form is the one am documents.
--            "am start --user $userId -a android.intent.action.MAIN " +
--                "-c android.intent.category.LAUNCHER -p $packageName"
+-    /**
+-     * Whether [packageName] is on a list that is switched on and that the watch will apply.
+-     *
+-     * What decides whether an app opened from the launcher is worth restarting: an app no list
+-     * applies to has nothing to read again.
+-     */
+-    fun isListed(key: String): Boolean = Signal.entries.any { appliesTo(it, key) }
+-
+-    private fun appliesTo(signal: Signal, key: String): Boolean =
+-        isSignalEnabled(signal) && key in appsFor(signal) && !carriesSession(signal)
+-
+-    /** Whether the accessibility list names [key] and is hidden for its user now. */
+-    fun isAccessibilityHiddenFor(key: String): Boolean =
+-        isSignalEnabled(Signal.ACCESSIBILITY) &&
+-            key in appsFor(Signal.ACCESSIBILITY) &&
+-            isHidden(Signal.ACCESSIBILITY, FirewallKey.userIdOf(key))
+-
+-    /** Whether the app named by [packageName] is the one a hide-then-open is waiting for. */
+-    fun isOpening(packageName: String): Boolean = openingPackage() == packageName
+-
+-    /** Whether this exact copy is the one a hide-then-open is waiting for. */
+-    fun isOpeningKey(key: String): Boolean = openingKey() == key
+-
+-    /**
+-     * Hides every signal whose list names [packageName], and takes the hold that keeps them
+-     * hidden until the platform names the app in front. The first half of a hide-then-open; the
+-     * caller does the opening.
+-     */
+-    @Synchronized
+-    fun hideAllFor(key: String): Boolean {
+-        val userId = FirewallKey.userIdOf(key)
+-        var hidden = false
+-        Signal.entries.forEach { signal ->
+-            if (!isSignalEnabled(signal)) return@forEach
+-            if (key !in appsFor(signal)) return@forEach
+-            if (carriesSession(signal)) return@forEach
+-            if (runCatching { hide(signal, userId) }.getOrDefault(false)) hidden = true
 +    private fun labels(keys: Collection<SettingKey>): String = Signal.entries
 +        .filter { signal -> signal.keys.any { it in keys } }
 +        .joinToString { message(it.labelRes) }
@@ -1297,178 +1342,8 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 +                else -> 0
 +            }
          }
--        // `set -e` keeps the marker off a start that failed, and am prints Error on the ones
--        // it answers anyway.
--        val out = runShellCommand("set -e; $command; echo hiding-opened") ?: return false
--        return out.contains("hiding-opened") && !out.contains("Error")
-     }
- 
--    /**
--     * Whether [packageName] is on a list that is switched on and that the watch will apply.
--     *
--     * What decides whether an app opened from the launcher is worth restarting: an app no list
--     * applies to has nothing to read again.
--     */
--    fun isListed(key: String): Boolean = Signal.entries.any { appliesTo(it, key) }
-+    private suspend fun waitForState(check: () -> Boolean): Boolean = withTimeoutOrNull(3_000L) {
-+        while (!check()) delay(100L)
-+        true
-+    } ?: false
- 
--    private fun appliesTo(signal: Signal, key: String): Boolean =
--        isSignalEnabled(signal) && key in appsFor(signal) && !carriesSession(signal)
-+    suspend fun openWithHiding(
-+        context: Context,
-+        packageName: String,
-+        token: Long? = null
-+    ): String? =
-+        withContext(Dispatchers.IO) {
-+            sessionLock.withLock {
-+                if (token != null) {
-+                    if (trampoline != (packageName to token) || System.currentTimeMillis() - token > OPENING_MS) {
-+                        return@withLock message(R.string.hiding_open_cancelled)
-+                    }
-+                    trampoline = null
-+                }
-+                val intent = app.packageManager.getLaunchIntentForPackage(packageName)
-+                    ?: return@withLock message(R.string.hiding_open_cancelled)
-+                val error = enter(packageName, rules(packageName)) {
-+                    withContext(Dispatchers.Main) { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-+                }
-+                if (error == null || holdsSettings()) HidingWatchService.refresh(app)
-+                error
-+            }
-+        }
- 
--    /** Whether the accessibility list names [key] and is hidden for its user now. */
--    fun isAccessibilityHiddenFor(key: String): Boolean =
--        isSignalEnabled(Signal.ACCESSIBILITY) &&
--            key in appsFor(Signal.ACCESSIBILITY) &&
--            isHidden(Signal.ACCESSIBILITY, FirewallKey.userIdOf(key))
-+    private suspend fun enter(packageName: String, signals: List<Signal>, launch: (suspend () -> Unit)?): String? {
-+        if (!hidingPackageName.matches(packageName) || packageName == app.packageName ||
-+            signals.isEmpty()) return message(R.string.hiding_open_cancelled)
-+        if (needsRecoveryBeforeEntry()) return message(R.string.hiding_recovery_required)
-+        if (!canWatch()) {
-+            logSettingsFailure("preflight_permissions", signals.flatMap { it.keys }, "foreground_unavailable")
-+            return message(R.string.hiding_foreground_unavailable)
-+        }
-+        if (!transportLock.tryLock()) return message(R.string.hiding_start_busy)
-+
-+        changingSettings = true
-+        var joined = false
-+        var launched = false
-+        var error: String? = null
-+        try {
-+            if (AdbStartRun.startInProgress()) fail(R.string.hiding_start_busy)
-+            val blocked = signals.filter(::carriesSession)
-+            if (blocked.isNotEmpty()) {
-+                logSettingsFailure("preflight_permissions", blocked.flatMap { it.keys }, "usage_access_required")
-+                fail(R.string.hiding_check_failed, blocked.joinToString { message(it.labelRes) })
-+            }
-+            val requested = ordered(signals.flatMap { it.keys })
-+            checkSettingsPermissions(requested)
-+            val before = entryValues(requested)
-+            val unreadable = requested.filterNot(before::containsKey)
-+            val wantsVpn = Signal.VPN in signals
-+            val vpnBefore = if (wantsVpn) vpnState() else HidingVpnState(null)
-+            val client = vpnBefore?.client
-+            val savedVpn = prefs.getString(VPN_CLIENT, null)
-+            val vpnConflict = savedVpn == packageName || wantsVpn && (vpnBefore == null || client != null &&
-+                (client == app.packageName || client == packageName || client in members() ||
-+                    savedVpn != null && savedVpn != client || chosenVpnClient()?.let { it != client } == true))
-+            if (unreadable.isNotEmpty() || vpnConflict) {
-+                if (vpnConflict) logSettingsFailure("read_original", emptyList(), "vpn_state_or_client_conflict")
-+                val failed = listOfNotNull(labels(unreadable).takeIf { it.isNotEmpty() },
-+                    message(Signal.VPN.labelRes).takeIf { vpnConflict })
-+                fail(R.string.hiding_check_failed, failed.joinToString())
-+            }
- 
--    /** Whether the app named by [packageName] is the one a hide-then-open is waiting for. */
--    fun isOpening(packageName: String): Boolean = openingPackage() == packageName
-+            val attempt = mutableMapOf<String, String?>()
-+            if (client != null) {
-+                attempt[VPN_CLIENT] = client
-+                persist(prefs.edit().putStringSet(ATTEMPT, encodeHidingValues(attempt)))
-+                if (!PackageTools.forceStopForCurrentUser(app, client)) {
-+                    logSettingsFailure("write_failed", emptyList(), "vpn_stop_refused")
-+                    fail(R.string.hiding_check_failed, message(Signal.VPN.labelRes))
-+                }
-+                if (!waitForState { vpnState() == HidingVpnState(null) }) {
-+                    logSettingsFailure("verify_failed", emptyList(), "vpn_stop_unconfirmed")
-+                    fail(R.string.hiding_check_failed, message(Signal.VPN.labelRes))
-+                }
-+            }
- 
--    /** Whether this exact copy is the one a hide-then-open is waiting for. */
--    fun isOpeningKey(key: String): Boolean = openingKey() == key
-+            val refused = hideSettings(requested, before, attempt)
-+            if (Signal.ACCESSIBILITY in signals && !waitForState(::accessibilityDown)) {
-+                logSettingsFailure("verify_failed", Signal.ACCESSIBILITY.keys, "accessibility_still_enabled")
-+                refused += Signal.ACCESSIBILITY.keys
-+            }
-+            val vpnFailed = wantsVpn && vpnState() != HidingVpnState(null)
-+            if (vpnFailed) logSettingsFailure("verify_failed", emptyList(), "vpn_stop_unconfirmed")
-+            refused += verifySettings(requested.filterNot { it in hidingDebugKeys }.associateWith { it.hidden }, "verify_failed")
-+            if (refused.isNotEmpty() || vpnFailed) {
-+                val failed = listOfNotNull(labels(refused).takeIf { it.isNotEmpty() },
-+                    message(Signal.VPN.labelRes).takeIf { vpnFailed })
-+                fail(R.string.hiding_check_failed, failed.joinToString())
-+            }
- 
--    /**
--     * Hides every signal whose list names [packageName], and takes the hold that keeps them
--     * hidden until the platform names the app in front. The first half of a hide-then-open; the
--     * caller does the opening.
--     */
--    @Synchronized
--    fun hideAllFor(key: String): Boolean {
--        val userId = FirewallKey.userIdOf(key)
--        var hidden = false
--        Signal.entries.forEach { signal ->
--            if (!isSignalEnabled(signal)) return@forEach
--            if (key !in appsFor(signal)) return@forEach
--            if (carriesSession(signal)) return@forEach
--            if (runCatching { hide(signal, userId) }.getOrDefault(false)) hidden = true
-+            val confirmed = requested.mapTo(mutableSetOf()) { it.id }
-+            if (launch != null) {
-+                val at = System.currentTimeMillis()
-+                // Keep the start and its durable acknowledgement together on Activity teardown.
-+                withContext(NonCancellable) {
-+                    launch()
-+                    launched = true
-+                    openings[packageName] = at
-+                    join(packageName, attempt, confirmed)
-+                    joined = true
-+                }
-+            } else {
-+                join(packageName, attempt, confirmed)
-+                joined = true
-+            }
-+        } catch (e: CancellationException) {
-+            throw e
-+        } catch (e: Exception) {
-+            Diag.warn(TAG, "hiding entry failed for $packageName", e)
-+            error = (e as? Failure)?.text ?: message(R.string.hiding_open_cancelled)
-+        } finally {
-+            try {
-+                if (!joined && launched) {
-+                    // The launch returned but committing the member failed. Keep the accepted
-+                    // member and the rollback record available for manual recovery.
-+                    prefs.edit().putStringSet(MEMBERS, members() + packageName).apply()
-+                    reportFailure(message(R.string.hiding_record_failed))
-+                } else if (!joined) withContext(NonCancellable) { rollbackAttempt() }
-+            } catch (e: Failure) {
-+                reportFailure(e.text)
-+                error = listOfNotNull(error, e.text).joinToString("\n")
-+            } finally {
-+                changingSettings = false
-+                transportLock.unlock()
-+            }
-         }
 -        openingRef.set(key to System.currentTimeMillis())
 -        return hidden
-+        return error
      }
  
 -    /**
@@ -1522,24 +1397,8 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -            managerStops.forget(key, stopAt)
 -            forgetOpening()
 -            return false
-+    internal fun hideSettings(
-+        requested: List<SettingKey>, before: Map<SettingKey, String?>, attempt: MutableMap<String, String?>,
-+        write: (SettingKey, String?) -> Boolean = { key, value -> put(key, value, "write_failed") }
-+    ): MutableSet<SettingKey> {
-+        val refused = mutableSetOf<SettingKey>()
-+        for (key in requested) {
-+            val original = before.getValue(key)
-+            if (original == key.hidden) continue
-+            attempt[key.id] = original
-+            persist(prefs.edit().putStringSet(ATTEMPT, encodeHidingValues(attempt)))
-+            if (!write(key, key.hidden)) {
-+                refused += key
-+                if (key in hidingDebugKeys) break
-+            }
-         }
-+        return refused
-+    }
- 
+-        }
+-
 -        val self = ShizukuApplication.appContext.packageName
 -        val trampoline = "$self/${HidingLaunchActivity::class.java.name}"
 -        val output = runShellCommand(
@@ -1548,28 +1407,38 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -        // No output is not a failure here: the trampoline may hide the shell's own transport
 -        // before `am start` has finished answering.
 -        val started = output == null || !output.contains("Error")
-+    internal fun join(packageName: String, attempt: Map<String, String?>, confirmed: Set<String>) {
-+        val edit = prefs.edit().putStringSet(MEMBERS, members() + packageName)
-+            .putStringSet(CONFIRMED, strings(CONFIRMED) + confirmed)
-+        if (!prefs.contains(SESSION_SINCE)) edit.putLong(SESSION_SINCE, System.currentTimeMillis())
-+        saveOriginals(edit, attempt)
-+        val client = attempt[VPN_CLIENT]
-+        if (client != null && !prefs.contains(VPN_CLIENT)) edit.putString(VPN_CLIENT, client)
-+        persist(edit.remove(ATTEMPT))
-+        exitDelay.reset()
-+    }
++    private suspend fun waitForState(check: () -> Boolean): Boolean = withTimeoutOrNull(3_000L) {
++        while (!check()) delay(100L)
++        true
++    } ?: false
  
 -        if (!started) {
 -            Diag.warn(TAG, "restart of $packageName did not take: $output")
 -            forgetOpening()
-+    private fun saveOriginals(edit: SharedPreferences.Editor, attempt: Map<String, String?>) {
-+        for (signal in Signal.entries) {
-+            val saved = originals(signal)
-+            val additions = attempt.filterKeys { id -> id !in saved && signal.keys.any { it.id == id } }
-+            if (additions.isNotEmpty()) edit.putStringSet(ORIGINALS + signal.name, encodeHidingValues(saved + additions))
++    suspend fun openWithHiding(
++        context: Context,
++        packageName: String,
++        token: Long? = null
++    ): String? =
++        withContext(Dispatchers.IO) {
++            sessionLock.withLock {
++                if (token != null) {
++                    if (trampoline != (packageName to token) || System.currentTimeMillis() - token > OPENING_MS) {
++                        return@withLock message(R.string.hiding_open_cancelled)
++                    }
++                    trampoline = null
++                }
++                val intent = app.packageManager.getLaunchIntentForPackage(packageName)
++                    ?: return@withLock message(R.string.hiding_open_cancelled)
++                val error = enter(packageName, rules(packageName)) {
++                    withContext(Dispatchers.Main) { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
++                }
++                if (error == null || holdsSettings()) HidingWatchService.refresh(app)
++                error
++            }
          }
 -        return started
-     }
+-    }
  
 -    /**
 -     * The stops [restartForLaunch] made in this hiding interval, per app.
@@ -1581,22 +1450,49 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -     */
 -    internal class ManagerStops {
 -        private val stops = HashMap<String, MutableList<Long>>()
-+    private fun accessibilityDown(): Boolean = runCatching {
-+        val manager = app.getSystemService(AccessibilityManager::class.java) ?: return false
-+        !manager.isEnabled && manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK).isEmpty()
-+    }.getOrDefault(false)
- 
+-
 -        @Synchronized
 -        fun record(packageName: String, at: Long) {
 -            stops.getOrPut(packageName) { mutableListOf() }.add(at)
-+    private fun vpnState(): HidingVpnState? = runCatching {
-+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-+            // Read the system VPN service only for the manager's user. A visible VPN network
-+            // by itself identifies neither the profile nor the app that needs to be restored.
-+            val dump = runShellCommand("dumpsys -t 2 vpn_management") ?: return null
-+            return parseHidingVpnState(dump, userId)
++    private suspend fun enter(packageName: String, signals: List<Signal>, launch: (suspend () -> Unit)?): String? {
++        if (!hidingPackageName.matches(packageName) || packageName == app.packageName ||
++            signals.isEmpty()) return message(R.string.hiding_open_cancelled)
++        if (needsRecoveryBeforeEntry()) return message(R.string.hiding_recovery_required)
++        if (!canWatch()) {
++            logSettingsFailure("preflight_permissions", signals.flatMap { it.keys }, "foreground_unavailable")
++            return message(R.string.hiding_foreground_unavailable)
          }
--
++        if (!transportLock.tryLock()) return message(R.string.hiding_start_busy)
++
++        changingSettings = true
++        var joined = false
++        var launched = false
++        var error: String? = null
++        try {
++            if (AdbStartRun.startInProgress()) fail(R.string.hiding_start_busy)
++            val blocked = signals.filter(::carriesSession)
++            if (blocked.isNotEmpty()) {
++                logSettingsFailure("preflight_permissions", blocked.flatMap { it.keys }, "usage_access_required")
++                fail(R.string.hiding_check_failed, blocked.joinToString { message(it.labelRes) })
++            }
++            val requested = ordered(signals.flatMap { it.keys })
++            checkSettingsPermissions(requested)
++            val before = entryValues(requested)
++            val unreadable = requested.filterNot(before::containsKey)
++            val wantsVpn = Signal.VPN in signals
++            val vpnBefore = if (wantsVpn) vpnState() else HidingVpnState(null)
++            val client = vpnBefore?.client
++            val savedVpn = prefs.getString(VPN_CLIENT, null)
++            val vpnConflict = savedVpn == packageName || wantsVpn && (vpnBefore == null || client != null &&
++                (client == app.packageName || client == packageName || client in members() ||
++                    savedVpn != null && savedVpn != client || chosenVpnClient()?.let { it != client } == true))
++            if (unreadable.isNotEmpty() || vpnConflict) {
++                if (vpnConflict) logSettingsFailure("read_original", emptyList(), "vpn_state_or_client_conflict")
++                val failed = listOfNotNull(labels(unreadable).takeIf { it.isNotEmpty() },
++                    message(Signal.VPN.labelRes).takeIf { vpnConflict })
++                fail(R.string.hiding_check_failed, failed.joinToString())
++            }
+ 
 -        /**
 -         * The exits of [packageName] at [exits] that are not one of our stops, in their order.
 -         *
@@ -1612,15 +1508,21 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -                    .filter { kotlin.math.abs(it - stop) <= FORCED_STOP_SLACK_MS }
 -                    .minByOrNull { kotlin.math.abs(it - stop) }
 -                    ?.let { unmatched.remove(it) }
--            }
++            val attempt = mutableMapOf<String, String?>()
++            if (client != null) {
++                attempt[VPN_CLIENT] = client
++                persist(prefs.edit().putStringSet(ATTEMPT, encodeHidingValues(attempt)))
++                if (!PackageTools.forceStopForCurrentUser(app, client)) {
++                    logSettingsFailure("write_failed", emptyList(), "vpn_stop_refused")
++                    fail(R.string.hiding_check_failed, message(Signal.VPN.labelRes))
++                }
++                if (!waitForState { vpnState() == HidingVpnState(null) }) {
++                    logSettingsFailure("verify_failed", emptyList(), "vpn_stop_unconfirmed")
++                    fail(R.string.hiding_check_failed, message(Signal.VPN.labelRes))
++                }
+             }
 -            return unmatched
-+        val manager = app.getSystemService(ConnectivityManager::class.java) ?: return null
-+        val connected = manager.allNetworks.any {
-+            manager.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-         }
-+        if (!connected) HidingVpnState(null) else (chosenVpnClient() ?: vpnCandidates().singleOrNull())
-+            ?.takeIf(hidingPackageName::matches)?.let(::HidingVpnState)
-+    }.getOrNull()
+-        }
  
 -        /**
 -         * The latest user exit of [packageName] at or after [sinceMillis], or null.
@@ -1632,62 +1534,73 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -        @Synchronized
 -        fun latestUserExit(packageName: String, exits: List<Long>, sinceMillis: Long): Long? =
 -            userExits(packageName, exits).filter { it >= sinceMillis }.maxOrNull()
--
++            val refused = hideSettings(requested, before, attempt)
++            if (Signal.ACCESSIBILITY in signals && !waitForState(::accessibilityDown)) {
++                logSettingsFailure("verify_failed", Signal.ACCESSIBILITY.keys, "accessibility_still_enabled")
++                refused += Signal.ACCESSIBILITY.keys
++            }
++            val vpnFailed = wantsVpn && vpnState() != HidingVpnState(null)
++            if (vpnFailed) logSettingsFailure("verify_failed", emptyList(), "vpn_stop_unconfirmed")
++            refused += verifySettings(requested.filterNot { it in hidingDebugKeys }.associateWith { it.hidden }, "verify_failed")
++            if (refused.isNotEmpty() || vpnFailed) {
++                val failed = listOfNotNull(labels(refused).takeIf { it.isNotEmpty() },
++                    message(Signal.VPN.labelRes).takeIf { vpnFailed })
++                fail(R.string.hiding_check_failed, failed.joinToString())
++            }
+ 
 -        /** Drops a stop recorded at [at] that did not happen, so it cannot take a user's exit. */
 -        @Synchronized
 -        fun forget(packageName: String, at: Long) {
 -            stops[packageName]?.remove(at)
--        }
-+    fun vpnCandidates(): List<String> = runCatching {
-+        app.packageManager.queryIntentServices(Intent("android.net.VpnService"), 0)
-+            .map { it.serviceInfo.packageName }.distinct()
-+    }.getOrDefault(emptyList())
- 
++            val confirmed = requested.mapTo(mutableSetOf()) { it.id }
++            if (launch != null) {
++                val at = System.currentTimeMillis()
++                // Keep the start and its durable acknowledgement together on Activity teardown.
++                withContext(NonCancellable) {
++                    launch()
++                    launched = true
++                    openings[packageName] = at
++                    join(packageName, attempt, confirmed)
++                    joined = true
++                }
++            } else {
++                join(packageName, attempt, confirmed)
++                joined = true
++            }
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            Diag.warn(TAG, "hiding entry failed for $packageName", e)
++            error = (e as? Failure)?.text ?: message(R.string.hiding_open_cancelled)
++        } finally {
++            try {
++                if (!joined && launched) {
++                    // The launch returned but committing the member failed. Keep the accepted
++                    // member and the rollback record available for manual recovery.
++                    prefs.edit().putStringSet(MEMBERS, members() + packageName).apply()
++                    reportFailure(message(R.string.hiding_record_failed))
++                } else if (!joined) withContext(NonCancellable) { rollbackAttempt() }
++            } catch (e: Failure) {
++                reportFailure(e.text)
++                error = listOfNotNull(error, e.text).joinToString("\n")
++            } finally {
++                changingSettings = false
++                transportLock.unlock()
++            }
+         }
+-
 -        @Synchronized
 -        fun clear() = stops.clear()
-+    fun chosenVpnClient(): String? = prefs.getString(VPN_CHOSEN, null)
-+    fun chooseVpnClient(packageName: String) {
-+        prefs.edit().putString(VPN_CHOSEN, packageName).apply()
++        return error
      }
  
 -    private val managerStops = ManagerStops()
-+    private suspend fun restoreVpn(client: String): Boolean {
-+        val state = vpnState() ?: return false
-+        if (state.client != null) return state.client == client
-+        if (!hidingPackageName.matches(client) || client == app.packageName) return false
-+        val command = when (client) {
-+            "com.github.metacubex.clash.meta" ->
-+                "am start --user $userId -a com.github.metacubex.clash.meta.action.START_CLASH " +
-+                    "-n com.github.metacubex.clash.meta/com.github.kr328.clash.ExternalControlActivity $VPN_ACTIVITY_FLAGS"
-+            "com.appshub.bettbox" -> "am start --user $userId -a com.appshub.bettbox.action.START " +
-+                "-n com.appshub.bettbox/com.appshub.bettbox.TempActivity $VPN_ACTIVITY_FLAGS"
-+            "com.follow.clash" -> "am start --user $userId -a com.follow.clash.action.START " +
-+                "-n com.follow.clash/.TempActivity $VPN_ACTIVITY_FLAGS"
-+            "com.getsurfboard" -> "am start --user $userId -a android.intent.action.VIEW -d surfboard:///start -p $client"
-+            "com.nebula.clashmi" -> {
-+                runShellCommand("timeout 2s cmd deviceidle tempwhitelist -u $userId -d 10000 $client")
-+                "am broadcast --user $userId --receiver-foreground --include-stopped-packages " +
-+                    "-a com.nebula.clashmi.action.CONNECT -n com.nebula.clashmi/com.nebula.clashmi.AutomationCommandReceiver"
-+            }
-+            else -> {
-+                val component = app.packageManager.getLaunchIntentForPackage(client)?.component ?: return false
-+                "am start --user $userId -n ${component.flattenToShortString().replace("$", "\\$")}"
-+            }
-+        }
-+        if (runShellCommand("timeout 3s $command && echo hiding_ok")?.endsWith("hiding_ok") != true) return false
-+        return waitForState { vpnState()?.client == client }
-+    }
- 
+-
 -    /** How far either side of a stop of ours an exit record is taken to be that stop. */
 -    private const val FORCED_STOP_SLACK_MS = 3_000L
-+    private const val VPN_ACTIVITY_FLAGS = "--activity-multiple-task --activity-no-history " +
-+        "--activity-no-animation --activity-exclude-from-recents"
- 
+-
 -    private val PACKAGE_NAME = Regex("""[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+""")
-+    private const val IDENTIFIER = """[\p{L}_$][\p{L}\p{N}_$]*"""
-+    private const val QUALIFIED_NAME = "$IDENTIFIER(?:\\.$IDENTIFIER)*"
-+    private val SERVICE_COMPONENT = Regex("$QUALIFIED_NAME/\\.?$QUALIFIED_NAME")
- 
+-
 -    /**
 -     * The app a hide-then-open is waiting for, and when it was asked for.
 -     *
@@ -1707,30 +1620,53 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -            if (System.currentTimeMillis() - hold.second <= OPENING_GRACE_MS) return hold
 -            // Only the hold that ran out; a newer one written meanwhile is read again.
 -            if (openingRef.compareAndSet(hold, null)) return null
-+    internal fun serviceIds(value: String): Set<String>? {
-+        val ids = mutableSetOf<String>()
-+        for (id in value.split(':')) {
-+            if (id.isEmpty()) continue
-+            if (!SERVICE_COMPONENT.matches(id)) return null
-+            ids.add(canonicalAccessibilityId(id))
++    internal fun hideSettings(
++        requested: List<SettingKey>, before: Map<SettingKey, String?>, attempt: MutableMap<String, String?>,
++        write: (SettingKey, String?) -> Boolean = { key, value -> put(key, value, "write_failed") }
++    ): MutableSet<SettingKey> {
++        val refused = mutableSetOf<SettingKey>()
++        for (key in requested) {
++            val original = before.getValue(key)
++            if (original == key.hidden) continue
++            attempt[key.id] = original
++            persist(prefs.edit().putStringSet(ATTEMPT, encodeHidingValues(attempt)))
++            if (!write(key, key.hidden)) {
++                refused += key
++                if (key in hidingDebugKeys) break
++            }
          }
-+        return ids
++        return refused
      }
  
 -    /** Lets go of [hold], and only of it. */
 -    private fun releaseOpening(hold: Pair<String, Long>) {
 -        openingRef.compareAndSet(hold, null)
-+    /** Android may reorder the restored services and shorten their class names. */
-+    internal fun restoredServicesMatch(expected: String?, actual: String?): Boolean {
-+        if (expected == null || actual == null) return expected == actual
-+        val wanted = serviceIds(expected) ?: return false
-+        return serviceIds(actual) == wanted
++    internal fun join(packageName: String, attempt: Map<String, String?>, confirmed: Set<String>) {
++        val edit = prefs.edit().putStringSet(MEMBERS, members() + packageName)
++            .putStringSet(CONFIRMED, strings(CONFIRMED) + confirmed)
++        if (!prefs.contains(SESSION_SINCE)) edit.putLong(SESSION_SINCE, System.currentTimeMillis())
++        saveOriginals(edit, attempt)
++        val client = attempt[VPN_CLIENT]
++        if (client != null && !prefs.contains(VPN_CLIENT)) edit.putString(VPN_CLIENT, client)
++        persist(edit.remove(ATTEMPT))
++        exitDelay.reset()
      }
  
 -    private fun openingKey(): String? = openingHold()?.first
--
++    private fun saveOriginals(edit: SharedPreferences.Editor, attempt: Map<String, String?>) {
++        for (signal in Signal.entries) {
++            val saved = originals(signal)
++            val additions = attempt.filterKeys { id -> id !in saved && signal.keys.any { it.id == id } }
++            if (additions.isNotEmpty()) edit.putStringSet(ORIGINALS + signal.name, encodeHidingValues(saved + additions))
++        }
++    }
+ 
 -    private fun openingPackage(): String? = openingKey()?.let { FirewallKey.packageOf(it) }
--
++    private fun accessibilityDown(): Boolean = runCatching {
++        val manager = app.getSystemService(AccessibilityManager::class.java) ?: return false
++        !manager.isEnabled && manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK).isEmpty()
++    }.getOrDefault(false)
+ 
 -    /**
 -     * The app a hide-then-open is holding the settings hidden for, or null.
 -     *
@@ -1738,14 +1674,28 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -     * pass of the watch, this hold is the only record that a debugging toggle is being held off.
 -     */
 -    fun pendingOpening(): String? = openingPackage()
--
++    private fun vpnState(): HidingVpnState? = runCatching {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++            // Read the system VPN service only for the manager's user. A visible VPN network
++            // by itself identifies neither the profile nor the app that needs to be restored.
++            val dump = runShellCommand("dumpsys -t 2 vpn_management") ?: return null
++            return parseHidingVpnState(dump, userId)
++        }
++        val manager = app.getSystemService(ConnectivityManager::class.java) ?: return null
++        val connected = manager.allNetworks.any {
++            manager.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
++        }
++        if (!connected) HidingVpnState(null) else (chosenVpnClient() ?: vpnCandidates().singleOrNull())
++            ?.takeIf(hidingPackageName::matches)?.let(::HidingVpnState)
++    }.getOrNull()
+ 
 -    private fun forgetOpening() {
 -        openingRef.set(null)
-+    internal fun restoredShellServicesMatch(expected: String?, output: String?): Boolean {
-+        if (output == null || !output.startsWith('[') || !output.endsWith("\n]")) return false
-+        val actual = output.substring(1, output.length - 2).takeUnless { it == "null" }
-+        return restoredServicesMatch(expected, actual)
-     }
+-    }
++    fun vpnCandidates(): List<String> = runCatching {
++        app.packageManager.queryIntentServices(Intent("android.net.VpnService"), 0)
++            .map { it.serviceInfo.packageName }.distinct()
++    }.getOrDefault(emptyList())
  
 -    private fun rememberHiddenSince() {
 -        // When the hiding started, which is what the exit records are compared against: an app
@@ -1755,14 +1705,9 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -                .putLong(PREF_HIDDEN_SINCE, System.currentTimeMillis())
 -                .apply()
 -        }
-+    private suspend fun verifySettings(
-+        expected: Map<SettingKey, String?>, failureStage: String
-+    ): List<SettingKey> {
-+        val actual = settingsReader.read(expected.keys.toList()) { keys, reason -> logSettingsFailure(failureStage, keys, reason) }
-+        val unconfirmed = actual.unconfirmed(expected)
-+        val mismatched = unconfirmed.filter(actual::containsKey)
-+        if (mismatched.isNotEmpty()) logSettingsFailure(failureStage, mismatched, "value_mismatch")
-+        return unconfirmed
++    fun chosenVpnClient(): String? = prefs.getString(VPN_CHOSEN, null)
++    fun chooseVpnClient(packageName: String) {
++        prefs.edit().putString(VPN_CHOSEN, packageName).apply()
      }
  
 -    fun hide(signal: Signal, userId: Int = UserHandleCompat.myUserId()): Boolean {
@@ -1780,7 +1725,24 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -                val current = readKey(key, userId)
 -                // What the setting says now is only an original if it is not already the lie.
 -                if (trustworthy(key, current)) saved[key.id] = current
--            }
++    private suspend fun restoreVpn(client: String): Boolean {
++        val state = vpnState() ?: return false
++        if (state.client != null) return state.client == client
++        if (!hidingPackageName.matches(client) || client == app.packageName) return false
++        val command = when (client) {
++            "com.github.metacubex.clash.meta" ->
++                "am start --user $userId -a com.github.metacubex.clash.meta.action.START_CLASH " +
++                    "-n com.github.metacubex.clash.meta/com.github.kr328.clash.ExternalControlActivity $VPN_ACTIVITY_FLAGS"
++            "com.appshub.bettbox" -> "am start --user $userId -a com.appshub.bettbox.action.START " +
++                "-n com.appshub.bettbox/com.appshub.bettbox.TempActivity $VPN_ACTIVITY_FLAGS"
++            "com.follow.clash" -> "am start --user $userId -a com.follow.clash.action.START " +
++                "-n com.follow.clash/.TempActivity $VPN_ACTIVITY_FLAGS"
++            "com.getsurfboard" -> "am start --user $userId -a android.intent.action.VIEW -d surfboard:///start -p $client"
++            "com.nebula.clashmi" -> {
++                runShellCommand("timeout 2s cmd deviceidle tempwhitelist -u $userId -d 10000 $client")
++                "am broadcast --user $userId --receiver-foreground --include-stopped-packages " +
++                    "-a com.nebula.clashmi.action.CONNECT -n com.nebula.clashmi/com.nebula.clashmi.AutomationCommandReceiver"
+             }
 -        }
 -        writeOriginals(signal, saved, userId)
 -
@@ -1791,21 +1753,14 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -                applied = false
 -            } else if (isRedacted(key, userId)) {
 -                markHidden(key, true, userId)
--            }
-+    private suspend fun restoreValues(values: Map<String, String?>, verifyDebug: Boolean) {
-+        val failed = mutableListOf<String>()
-+        val client = values[VPN_CLIENT]
-+        if (client != null && !restoreVpn(client)) {
-+            logSettingsFailure("restore_failed", emptyList(), "vpn_restore_unconfirmed")
-+            failed += message(Signal.VPN.labelRes)
++            else -> {
++                val component = app.packageManager.getLaunchIntentForPackage(client)?.component ?: return false
++                "am start --user $userId -n ${component.flattenToShortString().replace("$", "\\$")}"
+             }
          }
 -        return applied
-+        val selected = ordered(keys.filter { it.id in values })
-+        val expected = selected.associateWith { values.getValue(it.id) }
-+        val unconfirmed = settingsReader.restoreHidingSettings(expected, verifyDebug,
-+            write = { key, value -> put(key, value, "restore_failed") }, logFailure = ::logSettingsFailure)
-+        if (unconfirmed.isNotEmpty()) failed += labels(unconfirmed)
-+        if (failed.isNotEmpty()) fail(R.string.hiding_restore_failed, failed.joinToString())
++        if (runShellCommand("timeout 3s $command && echo hiding_ok")?.endsWith("hiding_ok") != true) return false
++        return waitForState { vpnState()?.client == client }
      }
  
 -    /**
@@ -1835,7 +1790,9 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -                }
 -                return@forEach
 -            }
--
++    private const val VPN_ACTIVITY_FLAGS = "--activity-multiple-task --activity-no-history " +
++        "--activity-no-animation --activity-exclude-from-recents"
+ 
 -            val value = saved.remove(key.id)
 -            // A stored value for a redacted key cannot be what the switch was, so the value that
 -            // brings it back is used instead of replaying a redacted zero.
@@ -1859,7 +1816,10 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -                Diag.warn(TAG, "not restoring ${key.id}: the remembered value is the hidden one")
 -                return@forEach
 -            }
--
++    private const val IDENTIFIER = """[\p{L}_$][\p{L}\p{N}_$]*"""
++    private const val QUALIFIED_NAME = "$IDENTIFIER(?:\\.$IDENTIFIER)*"
++    private val SERVICE_COMPONENT = Regex("$QUALIFIED_NAME/\\.?$QUALIFIED_NAME")
+ 
 -            if (!writeKey(key, restoreTo, userId, restoring = true)) {
 -                Diag.warn(TAG, "restoring ${key.id} would not take")
 -                applied = false
@@ -1867,21 +1827,23 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -            } else {
 -                markHidden(key, false, userId)
 -            }
--        }
-+    internal suspend fun rollbackAttempt(
-+        restore: suspend (Map<String, String?>) -> Unit = { restoreValues(it, verifyDebug = false) }
-+    ) {
-+        restore(decodeHidingValues(strings(ATTEMPT)))
-+        val edit = prefs.edit().remove(ATTEMPT)
-+        if (!hasSessionMembers()) edit.remove(DEBUG_SNAPSHOT)
-+        persist(edit)
++    internal fun serviceIds(value: String): Set<String>? {
++        val ids = mutableSetOf<String>()
++        for (id in value.split(':')) {
++            if (id.isEmpty()) continue
++            if (!SERVICE_COMPONENT.matches(id)) return null
++            ids.add(canonicalAccessibilityId(id))
+         }
++        return ids
 +    }
  
 -        writeOriginals(signal, saved, userId)
 -        return applied
-+    private fun reportFailure(text: String) {
-+        Diag.warn(TAG, text)
-+        prefs.edit().putString(FAILURE, text).commit()
++    /** Android may reorder the restored services and shorten their class names. */
++    internal fun restoredServicesMatch(expected: String?, actual: String?): Boolean {
++        if (expected == null || actual == null) return expected == actual
++        val wanted = serviceIds(expected) ?: return false
++        return serviceIds(actual) == wanted
      }
  
 -    /** Puts everything back, for every user a record was written under. */
@@ -1897,14 +1859,10 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -            }
 -        }
 -        return all
-+    // .8 temporary values are a last resort for keys with no saved session original.
-+    // Keep every source intact until the entire restore has been confirmed.
-+    internal fun prepareRestore(): Map<String, String?> {
-+        val values = decodeHidingValues(strings(TEMPORARY)).toMutableMap()
-+        values.putAll(decodeHidingValues(strings(ATTEMPT)))
-+        Signal.entries.forEach { values.putAll(originals(it)) }
-+        prefs.getString(VPN_CLIENT, null)?.let { values[VPN_CLIENT] = it }
-+        return values
++    internal fun restoredShellServicesMatch(expected: String?, output: String?): Boolean {
++        if (output == null || !output.startsWith('[') || !output.endsWith("\n]")) return false
++        val actual = output.substring(1, output.length - 2).takeUnless { it == "null" }
++        return restoredServicesMatch(expected, actual)
      }
  
 -    /**
@@ -1922,17 +1880,14 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -            name.substringAfterLast('_', "").toIntOrNull()?.let { ids.add(it) }
 -        }
 -        return ids
-+    // A selected switch already off on entry needed no hide write. A normal start can
-+    // change it. Only include selected keys with known originals, never the whole snapshot.
-+    internal fun rememberSelectedSwitches() {
-+        val selected = strings(CONFIRMED)
-+        val missing = decodeHidingValues(strings(DEBUG_SNAPSHOT)).filter { (id, value) ->
-+            id in selected && hidingDebugKeys.any { it.id == id } && validDebugValue(value)
-+        } - prepareRestore().keys
-+        if (missing.isEmpty()) return
-+        val edit = prefs.edit()
-+        saveOriginals(edit, missing)
-+        persist(edit)
++    private suspend fun verifySettings(
++        expected: Map<SettingKey, String?>, failureStage: String
++    ): List<SettingKey> {
++        val actual = settingsReader.read(expected.keys.toList()) { keys, reason -> logSettingsFailure(failureStage, keys, reason) }
++        val unconfirmed = actual.unconfirmed(expected)
++        val mismatched = unconfirmed.filter(actual::containsKey)
++        if (mismatched.isNotEmpty()) logSettingsFailure(failureStage, mismatched, "value_mismatch")
++        return unconfirmed
      }
  
 -    /**
@@ -1944,9 +1899,19 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -    private fun putBack(signal: Signal) {
 -        usersWithRecords().forEach { userId ->
 -            if (hasRecord(signal, userId)) restore(signal, userId)
--        }
-+    suspend fun exitNow(): Unit = sessionLock.withLock {
-+        exitLocked(manual = true)
++    private suspend fun restoreValues(values: Map<String, String?>, verifyDebug: Boolean) {
++        val failed = mutableListOf<String>()
++        val client = values[VPN_CLIENT]
++        if (client != null && !restoreVpn(client)) {
++            logSettingsFailure("restore_failed", emptyList(), "vpn_restore_unconfirmed")
++            failed += message(Signal.VPN.labelRes)
+         }
++        val selected = ordered(keys.filter { it.id in values })
++        val expected = selected.associateWith { values.getValue(it.id) }
++        val unconfirmed = settingsReader.restoreHidingSettings(expected, verifyDebug,
++            write = { key, value -> put(key, value, "restore_failed") }, logFailure = ::logSettingsFailure)
++        if (unconfirmed.isNotEmpty()) failed += labels(unconfirmed)
++        if (failed.isNotEmpty()) fail(R.string.hiding_restore_failed, failed.joinToString())
      }
  
 -    /**
@@ -1970,31 +1935,48 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -        else -> originals(signal, userId).isNotEmpty() || run {
 -            val hidden = hiddenKeys(userId)
 -            signal.keys.any { isRedacted(it, userId) && it.id in hidden }
-+    // Stop can be followed by RUNNING between two watch passes. Drop the wait on the
-+    // upstream preference change without cancelling, replacing or owning any start work.
-+    private val stopListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-+        if (key == ShizukuSettings.Keys.KEY_MANUALLY_STOPPED && ShizukuSettings.getManuallyStopped() && waiting != null) {
-+            prefs.edit().putString(FAILURE, message(R.string.hiding_reconnect_user_stop)).apply()
-+            clearWait()
-         }
+-        }
++    internal suspend fun rollbackAttempt(
++        restore: suspend (Map<String, String?>) -> Unit = { restoreValues(it, verifyDebug = false) }
++    ) {
++        restore(decodeHidingValues(strings(ATTEMPT)))
++        val edit = prefs.edit().remove(ATTEMPT)
++        if (!hasSessionMembers()) edit.remove(DEBUG_SNAPSHOT)
++        persist(edit)
      }
  
 -    /** Whether any user's record says a signal is hidden, or it is hidden anywhere. */
 -    fun isHeld(signal: Signal): Boolean = usersWithRecords().any { userId ->
 -        hasRecord(signal, userId) || isHidden(signal, userId)
-+    private fun clearWait() {
-+        if (waiting == null) return
-+        waiting = null
-+        prefs.unregisterOnSharedPreferenceChangeListener(stopListener)
++    private fun reportFailure(text: String) {
++        Diag.warn(TAG, text)
++        prefs.edit().putString(FAILURE, text).commit()
      }
  
 -    // ---- the tunnel --------------------------------------------------------------
--
++    // .8 temporary values are a last resort for keys with no saved session original.
++    // Keep every source intact until the entire restore has been confirmed.
++    internal fun prepareRestore(): Map<String, String?> {
++        val values = decodeHidingValues(strings(TEMPORARY)).toMutableMap()
++        values.putAll(decodeHidingValues(strings(ATTEMPT)))
++        Signal.entries.forEach { values.putAll(originals(it)) }
++        prefs.getString(VPN_CLIENT, null)?.let { values[VPN_CLIENT] = it }
++        return values
++    }
+ 
 -    private const val PREF_VPN_CLIENT = "hiding_vpn_client"
 -    private const val PREF_VPN_CHOSEN = "hiding_vpn_chosen"
-+    internal fun beginWait(manual: Boolean, now: Long) {
-+        waiting = ServerWait(manual, now)
-+        prefs.registerOnSharedPreferenceChangeListener(stopListener)
++    // A selected switch already off on entry needed no hide write. A normal start can
++    // change it. Only include selected keys with known originals, never the whole snapshot.
++    internal fun rememberSelectedSwitches() {
++        val selected = strings(CONFIRMED)
++        val missing = decodeHidingValues(strings(DEBUG_SNAPSHOT)).filter { (id, value) ->
++            id in selected && hidingDebugKeys.any { it.id == id } && validDebugValue(value)
++        } - prepareRestore().keys
++        if (missing.isEmpty()) return
++        val edit = prefs.edit()
++        saveOriginals(edit, missing)
++        persist(edit)
 +    }
  
 -    /**
@@ -2010,24 +1992,11 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -            .mapNotNull { manager.getNetworkCapabilities(it) }
 -            .any { it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) }
 -    }.getOrDefault(false)
-+    internal fun cancelOnReturn(foreground: Set<String>?) {
-+        if (waiting?.manual == false && foreground?.any(members()::contains) == true) clearWait()
-+    }
++    suspend fun exitNow() = exits.manual()
  
 -    private fun connectivity(): ConnectivityManager? =
 -        ShizukuApplication.application.getSystemService(ConnectivityManager::class.java)
-+    // Read the upstream unique work only while disconnected. A retry may be waiting for
-+    // connectivity even when the last individual attempt reported failure.
-+    private suspend fun startPending(previous: ServerWait?): Boolean {
-+        val queued = withTimeoutOrNull(1000L) {
-+            WorkManager.getInstance(app).getWorkInfosForUniqueWorkFlow(AdbStartWorker.UNIQUE_WORK_NAME)
-+                .first().any { !it.state.isFinished }
-+        } ?: fail(R.string.hiding_reconnect_failed)
-+        if (queued || previous == null) return queued
-+        // Allow asynchronous dispatch (including the root availability check) its normal grace.
-+        return StartStatusReporter.status.value !is StartStatus.Failed &&
-+            SystemClock.elapsedRealtime() - previous.since < ShizukuStateMachine.STARTING_GRACE_MS
-+    }
++    internal suspend fun binderReceived(request: HidingExit) = exits.binderReceived(request)
  
 -    /**
 -     * The apps that could be holding a tunnel, which is every app declaring a VpnService.
@@ -2060,31 +2029,19 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -                        !packageName.contains(' ')
 -                    ) {
 -                        keys.add(FirewallKey.of(user.id, packageName))
-+    private suspend fun serviceReady(manual: Boolean, previous: ServerWait?): Boolean {
-+        val alive = shellAvailable()
-+        val method = ShizukuSettings.getStartMethod()
-+        val canStart = !alive && method != ShizukuSettings.StartMethod.SYSTEM
-+        val busy = AdbStartRun.startInProgress() || canStart && !ShizukuSettings.getManuallyStopped() && startPending(previous)
-+        val stopped = ShizukuSettings.getManuallyStopped() || previous != null && waiting !== previous
-+        val action = exitService(alive && shellUsable(), stopped, busy, previous != null, canStart)
-+        when (action) {
-+            ExitService.READY -> return true
-+            ExitService.FAILED -> fail(if (stopped) R.string.hiding_reconnect_user_stop else R.string.hiding_reconnect_failed)
-+            ExitService.START, ExitService.WAIT -> {
-+                if (previous == null) {
-+                    rememberSelectedSwitches()
-+                    beginWait(manual, SystemClock.elapsedRealtime())
-+                    if (ShizukuSettings.getManuallyStopped()) fail(R.string.hiding_reconnect_user_stop)
-+                    if (action == ExitService.START && waiting != null) {
-+                        ShizukuReceiverStarter.start(app, startMethod = method, reason = "hiding exit")
-                     }
-                 }
-+                return false
-             }
+-                    }
+-                }
+-            }
++    // Latch a stop even if RUNNING clears the preference before the next pass.
++    // All journal edits and listener cleanup stay on the serialized IO path.
++    private val stopListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
++        if (key == ShizukuSettings.Keys.KEY_MANUALLY_STOPPED && ShizukuSettings.getManuallyStopped()) {
++            waiting?.userStopped = true
          }
 -        keys.toList()
 -    }.getOrDefault(emptyList())
--
++    }
+ 
 -    /**
 -     * The client to act on: the one chosen, or the only one there is.
 -     *
@@ -2096,18 +2053,44 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -        val candidates = vpnCandidates()
 -        chosenVpnClient()?.let { return canonicalVpnClient(it, candidates) }
 -        if (candidates.size == 1) return candidates.first()
--
++    private fun clearWait(stage: String) {
++        val request = waiting ?: return
++        exits.finish()
++        prefs.unregisterOnSharedPreferenceChangeListener(stopListener)
++        request.trace(stage)
++    }
+ 
 -        // Deliberately not "the first known client": a known name is not the same as the client
 -        // behind the tunnel, and stopping one while starting another would leave the device
 -        // without the VPN it had and with one it did not ask for.
--
++    internal fun beginWait(request: HidingExit) {
++        exits.begin(request)
++        prefs.registerOnSharedPreferenceChangeListener(stopListener)
++    }
+ 
 -        Diag.warn(TAG, "a VPN is up and ${candidates.size} clients could hold it: $candidates")
 -        return null
--    }
--
++    internal fun cancelOnReturn(foreground: Set<String>?) {
++        val request = waiting ?: return
++        if (request.cancelOnReturn && !request.userStopped && !ShizukuSettings.getManuallyStopped() &&
++            foreground?.any(members()::contains) == true) clearWait("cancelled")
+     }
+ 
 -    fun chosenVpnClient(): String? =
 -        ShizukuSettings.getPreferences().getString(PREF_VPN_CHOSEN, null)
--
++    // Read the upstream unique work only while disconnected. A retry may be waiting for
++    // connectivity even when the last individual attempt reported failure.
++    private suspend fun startPending(previous: HidingExit?): Boolean {
++        val queued = withTimeoutOrNull(1000L) {
++            WorkManager.getInstance(app).getWorkInfosForUniqueWorkFlow(AdbStartWorker.UNIQUE_WORK_NAME)
++                .first().any { !it.state.isFinished }
++        } ?: fail(R.string.hiding_reconnect_failed)
++        if (queued || previous == null) return queued
++        // Allow asynchronous dispatch (including the root availability check) its normal grace.
++        return StartStatusReporter.status.value !is StartStatus.Failed &&
++            SystemClock.elapsedRealtime() - previous.since < ShizukuStateMachine.STARTING_GRACE_MS
++    }
+ 
 -    /**
 -     * The key a stored client name refers to now.
 -     *
@@ -2124,21 +2107,49 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 -        val packageName = FirewallKey.packageOf(stored)
 -        val matches = candidates.filter { FirewallKey.packageOf(it) == packageName }
 -        return if (matches.size == 1) matches.first() else stored
--    }
--
++    private fun HidingExit.checkStop() {
++        if (userStopped || ShizukuSettings.getManuallyStopped()) fail(R.string.hiding_reconnect_user_stop)
+     }
+ 
 -    /** Set once a choice has been made, so a second client cannot be acted on by accident. */
 -    fun chooseVpnClient(key: String) {
 -        ShizukuSettings.getPreferences().edit().putString(PREF_VPN_CHOSEN, key).apply()
++    private suspend fun HidingExit.serviceReady(first: Boolean): Boolean {
++        checkStop()
++        val method = ShizukuSettings.getStartMethod()
++        val canStart = method != ShizukuSettings.StartMethod.SYSTEM
++        val busy = AdbStartRun.startInProgress() || confirmed == null && canStart && !shellAvailable() &&
++            startPending(if (first) null else this)
++        // Re-sample after the WorkManager query. Binder may have arrived while it suspended.
++        val alive = shellAvailable()
++        val action = exitService(alive, alive && shellUsable(), busy, !first, canStart, SystemClock.elapsedRealtime())
++        checkStop()
++        when (action) {
++            ExitService.READY -> {
++                if (first && busy) rememberSelectedSwitches()
++                allowStart = false
++                return true
++            }
++            ExitService.FAILED -> fail(R.string.hiding_reconnect_failed)
++            ExitService.START, ExitService.WAIT -> {
++                if (first) rememberSelectedSwitches()
++                allowStart = true
++                if (action == ExitService.START) {
++                    currentCoroutineContext().ensureActive()
++                    checkStop()
++                    ShizukuReceiverStarter.start(app, startMethod = method, reason = "hiding exit")
++                }
++                return false
++            }
++        }
      }
  
 -    private fun rememberedVpnClient(): String? =
 -        ShizukuSettings.getPreferences().getString(PREF_VPN_CLIENT, null)
--
--    private fun rememberVpnClient(key: String) {
--        ShizukuSettings.getPreferences().edit().putString(PREF_VPN_CLIENT, key).apply()
 +    // One pass only. A network wait returns to the watch with both locks released.
-+    private suspend fun exitLocked(manual: Boolean, previous: ServerWait? = waiting) {
-+        if (!holdsSettings() && failure() == null) return
++    private suspend fun exitLocked(manual: Boolean) {
++        val previous = waiting
++        if (previous == null && !holdsSettings() && failure() == null) return
 +        if (manual && previous != null) previous.manual = true
 +        if (!transportLock.tryLock()) {
 +            if (manual && previous == null) reportFailure(message(R.string.hiding_start_busy))
@@ -2150,24 +2161,32 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 +            val unknown = unknownLegacyKeys()
 +            if (unknown.isNotEmpty()) fail(R.string.hiding_legacy_unknown, labels(unknown))
 +            val apps = members()
-+            val values = prepareRestore()
-+            val needsServer = apps.isNotEmpty() || VPN_CLIENT in values
-+            if (needsServer && !serviceReady(manual, previous)) return
-+            fun checkStop() {
-+                if (needsServer && (ShizukuSettings.getManuallyStopped() || previous != null && waiting !== previous)) {
-+                    fail(R.string.hiding_reconnect_user_stop)
++            if (previous == null && apps.isEmpty()) {
++                val values = prepareRestore()
++                if (VPN_CLIENT !in values) {
++                    if (values.isNotEmpty()) restoreValues(values, verifyDebug = true)
++                    clearSession()
++                    return
 +                }
 +            }
++            // Publish the identity before probing so even a very early callback can wake us.
++            val request = previous ?: newExit(manual)
++            if (!request.serviceReady(previous == null)) return
++            val context = currentCoroutineContext()
 +            val stopTimes = mutableMapOf<String, Long>()
-+            exitHidingSession(
++            val result = request.exitHidingSession(
 +                members = apps,
 +                mayExit = { targets ->
-+                    checkStop()
-+                    manual || (observeForeground(preferShell = true)
-+                        ?: fail(R.string.hiding_foreground_unavailable)).packages.none(targets::contains)
++                    request.checkStop()
++                    if (targets.isEmpty() || !request.cancelOnReturn) true else {
++                        val foreground = observeForeground(preferShell = true)
++                        if (foreground == null && !manual) fail(R.string.hiding_foreground_unavailable)
++                        foreground?.packages?.any(targets::contains) != true
++                    }
 +                },
 +                stop = { pkg ->
-+                    checkStop()
++                    context.ensureActive()
++                    request.checkStop()
 +                    val at = System.currentTimeMillis()
 +                    PackageTools.requestForceStopForCurrentUser(app, pkg).also { if (it) stopTimes[pkg] = at }
 +                },
@@ -2176,26 +2195,50 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 +                    if (stopped) stopTimes[pkg]?.let { managerStops.record(pkg, it) }
 +                    stopped
 +                },
++                busy = {
++                    context.ensureActive()
++                    request.checkStop()
++                    if (!shellAvailable()) fail(R.string.hiding_reconnect_failed)
++                    AdbStartRun.startInProgress()
++                },
 +                restore = {
-+                    checkStop()
++                    val values = prepareRestore()
++                    request.checkStop()
 +                    if (values.isNotEmpty()) restoreValues(values, verifyDebug = true)
 +                    clearSession()
 +                },
 +                onStopFailed = { fail(R.string.hiding_stop_failed, it.joinToString()) }
 +            )
-+            clearWait()
++            when (result) {
++                // A start could have begun during the batch itself.
++                ExitResult.WAIT -> if (previous == null) rememberSelectedSwitches()
++                ExitResult.CANCELLED -> clearWait("cancelled")
++                ExitResult.RESTORED -> clearWait("restored")
++            }
 +        } catch (e: CancellationException) {
-+            clearWait()
++            clearWait("cancelled")
 +            reportFailure(message(R.string.hiding_recovery_required))
 +            throw e
 +        } catch (e: Exception) {
-+            clearWait()
-+            Diag.warn(TAG, "hiding exit failed", e)
-+            reportFailure((e as? Failure)?.text ?: message(R.string.hiding_reconnect_failed))
++            clearWait("failed")
++            // Failure text for the UI can include member names. Keep it out of Diag.
++            prefs.edit().putString(FAILURE, (e as? Failure)?.text ?: message(R.string.hiding_reconnect_failed)).commit()
 +        } finally {
 +            changingSettings = false
 +            transportLock.unlock()
 +        }
++    }
+ 
+-    private fun rememberVpnClient(key: String) {
+-        ShizukuSettings.getPreferences().edit().putString(PREF_VPN_CLIENT, key).apply()
++    private fun newExit(manual: Boolean): HidingExit {
++        val since = SystemClock.elapsedRealtime()
++        val request = HidingExit(manual, since) { stage ->
++            Diag.info(TAG, "hiding exit $stage elapsedMs=${SystemClock.elapsedRealtime() - since}")
++        }
++        beginWait(request)
++        request.trace(if (manual) "start manual" else "start auto")
++        return request
      }
  
 -    private fun forgetVpnClient() {
@@ -2232,7 +2275,7 @@ index 0e65d76cf651c832770d299c0c949691afd3179b..fedac5fb2f56225212330b0be2fa5b9f
 +        val watch = foreground?.systemTop ?: WatchTop(top, userId)
 +        waiting?.let { pending ->
 +            cancelOnReturn(foreground?.packages)
-+            if (waiting === pending) exitLocked(pending.manual, pending)
++            if (waiting === pending) exitLocked(pending.manual)
 +            return@withLock watch
          }
 -
@@ -2755,11 +2798,14 @@ index 5ff9bac9c018baf24c95a8f9e21623e79ce68fab..31b3a28cddad780f1017497e55a453d7
  }
 diff --git a/manager/src/main/java/moe/shizuku/manager/manage/HidingSession.kt b/manager/src/main/java/moe/shizuku/manager/manage/HidingSession.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..1b0f0cdcf1fffed54ff59c14a95b1a3f20bb697a
+index 0000000000000000000000000000000000000000..c58ce81e74facc9ef4c0d27732c2de73b87f7229
 --- /dev/null
 +++ b/manager/src/main/java/moe/shizuku/manager/manage/HidingSession.kt
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,152 @@
 +package moe.shizuku.manager.manage
++
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
 +
 +internal val hidingPackageName = Regex("""[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+""")
 +
@@ -2782,32 +2828,90 @@ index 0000000000000000000000000000000000000000..1b0f0cdcf1fffed54ff59c14a95b1a3f
 +
 +internal enum class ExitService { READY, START, WAIT, FAILED }
 +
-+/** Only a usable server can release the stop batch. Work status can only extend the wait. */
-+internal fun exitService(
-+    usable: Boolean, stopped: Boolean, busy: Boolean, waiting: Boolean, canStart: Boolean
-+): ExitService = when {
-+    stopped -> ExitService.FAILED
-+    usable && !busy -> ExitService.READY
-+    !usable && !canStart -> ExitService.FAILED
-+    busy -> ExitService.WAIT
-+    waiting -> ExitService.FAILED
-+    else -> ExitService.START
++internal const val HIDING_POLL_MS = 1200L
++
++/** Watch passes already own the session lock. Queue clicks and Binder events on that same lock. */
++internal class HidingExitGate(private val lock: Mutex, private val run: suspend (Boolean) -> Unit) {
++    @Volatile var current: HidingExit? = null
++        private set
++    @Volatile private var generation = 0L
++
++    fun begin(request: HidingExit) {
++        current = request
++    }
++
++    fun finish() {
++        current = null
++        generation++
++    }
++
++    suspend fun manual() {
++        // A click queued behind a failed/cancelled pass is not a fresh retry.
++        val ticket = generation
++        lock.withLock { if (generation == ticket) run(true) }
++    }
++
++    suspend fun binderReceived(request: HidingExit) = lock.withLock {
++        if (current === request) run(request.manual)
++    }
 +}
 +
-+internal suspend fun exitHidingSession(
++/** Only a usable server can release the stop batch. Work status can only extend the wait. */
++internal fun HidingExit.exitService(
++    alive: Boolean, usable: Boolean, busy: Boolean, waiting: Boolean, canStart: Boolean, now: Long
++): ExitService {
++    if (userStopped) return ExitService.FAILED
++    if (alive && usable) return ExitService.READY
++    if (confirmed != null) return ExitService.FAILED
++    if (alive) {
++        // Binder delivery can precede a working shell. Give the regular watch a turn,
++        // even if RUNNING already ended the starting grace. Duplicates don't extend it.
++        val first = shellPendingSince ?: now.also { shellPendingSince = it }
++        return if (busy || now - first < HIDING_POLL_MS) ExitService.WAIT else ExitService.FAILED
++    }
++    return when {
++        !canStart -> ExitService.FAILED
++        busy -> ExitService.WAIT
++        waiting -> ExitService.FAILED
++        else -> ExitService.START
++    }
++}
++
++/** One request, confined to the session lock except for the upstream stop signal. */
++internal class HidingExit(var manual: Boolean, val since: Long, val trace: (String) -> Unit = {}) {
++    @Volatile var userStopped = false
++    @Volatile var allowStart = false
++    var confirmed: Set<String>? = null
++    var shellPendingSince: Long? = null
++    val cancelOnReturn get() = !manual || confirmed != null
++}
++
++internal enum class ExitResult { CANCELLED, WAIT, RESTORED }
++
++internal suspend fun HidingExit.exitHidingSession(
 +    members: Set<String>,
 +    mayExit: (Set<String>) -> Boolean,
 +    stop: (String) -> Boolean,
 +    isStopped: (String) -> Boolean,
++    busy: () -> Boolean,
 +    restore: suspend () -> Unit,
 +    onStopFailed: (List<String>) -> Nothing
-+): Boolean {
-+    if (!mayExit(members)) return false
++): ExitResult {
++    val stopped = confirmed
++    if (stopped != null && stopped != members) return ExitResult.CANCELLED
++    if (!mayExit(members)) return ExitResult.CANCELLED
 +    val ordered = members.sorted()
-+    val failures = (ordered.filterNot(stop) + ordered.filterNot(isStopped)).distinct()
++    // A later pass only rechecks the stopped flags. Never close a reopened app.
++    val rejected = if (stopped == null) ordered.filterNot(stop) else emptyList()
++    val failures = (rejected + ordered.filterNot(isStopped)).distinct()
 +    if (failures.isNotEmpty()) onStopFailed(failures)
++    if (stopped == null) {
++        confirmed = members
++        if (members.isNotEmpty()) trace("members_stopped")
++    }
++    if (busy()) return ExitResult.WAIT
 +    restore()
-+    return true
++    return ExitResult.RESTORED
 +}
 +
 +/** A missing setting is a valid saved value. A failed read never creates an entry. */
@@ -3274,7 +3378,7 @@ index 48591777ca880310d4cebed68aad39fbd572d5c5..d7fa0efa018bd5a0062e58ff62cefee5
          else -> Change.FOREGROUND
      }
 diff --git a/manager/src/main/java/moe/shizuku/manager/service/HidingWatchService.kt b/manager/src/main/java/moe/shizuku/manager/service/HidingWatchService.kt
-index bf0e8495d2526415b44fb0788f2a71e6165807c2..d97259b782942f23b8ce1775b5afa7c430464a79 100644
+index bf0e8495d2526415b44fb0788f2a71e6165807c2..e8db41c8a9fc7c2a1ffbe3045d2c65a0371d7b95 100644
 --- a/manager/src/main/java/moe/shizuku/manager/service/HidingWatchService.kt
 +++ b/manager/src/main/java/moe/shizuku/manager/service/HidingWatchService.kt
 @@ -1,6 +1,5 @@
@@ -3284,7 +3388,7 @@ index bf0e8495d2526415b44fb0788f2a71e6165807c2..d97259b782942f23b8ce1775b5afa7c4
  import android.app.NotificationManager
  import android.app.PendingIntent
  import android.app.Service
-@@ -9,11 +8,10 @@ import android.content.Intent
+@@ -9,120 +8,62 @@ import android.content.Intent
  import android.content.pm.ServiceInfo
  import android.os.Build
  import android.os.IBinder
@@ -3297,7 +3401,11 @@ index bf0e8495d2526415b44fb0788f2a71e6165807c2..d97259b782942f23b8ce1775b5afa7c4
  import kotlinx.coroutines.CoroutineScope
  import kotlinx.coroutines.Dispatchers
  import kotlinx.coroutines.Job
-@@ -24,105 +22,45 @@ import kotlinx.coroutines.isActive
+ import kotlinx.coroutines.SupervisorJob
+ import kotlinx.coroutines.cancel
++import kotlinx.coroutines.channels.Channel
+ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.isActive
  import kotlinx.coroutines.launch
  import kotlinx.coroutines.withContext
  import java.util.concurrent.atomic.AtomicBoolean
@@ -3310,7 +3418,9 @@ index bf0e8495d2526415b44fb0788f2a71e6165807c2..d97259b782942f23b8ce1775b5afa7c4
  import moe.shizuku.manager.ktx.isUserUnlockedCompat
 -import moe.shizuku.manager.manage.FirewallKey
  import moe.shizuku.manager.manage.ForceDark
++import moe.shizuku.manager.manage.HIDING_POLL_MS
  import moe.shizuku.manager.manage.Hiding
++import moe.shizuku.manager.manage.HidingExit
  import moe.shizuku.manager.manage.HidingGrants
  import moe.shizuku.manager.manage.RotationOverride
 -import moe.shizuku.manager.manage.Signal
@@ -3320,6 +3430,7 @@ index bf0e8495d2526415b44fb0788f2a71e6165807c2..d97259b782942f23b8ce1775b5afa7c4
  import moe.shizuku.manager.utils.Diag
 +import moe.shizuku.manager.utils.UserHandleCompat
  import moe.shizuku.manager.utils.createChannelCompat
++import rikka.shizuku.Shizuku
  
 -/**
 - * The watch: while an app on one of the hiding lists is in front, the settings it objects to are
@@ -3348,10 +3459,10 @@ index bf0e8495d2526415b44fb0788f2a71e6165807c2..d97259b782942f23b8ce1775b5afa7c4
 -
      companion object {
          private const val TAG = AppConstants.TAG
--
-         private const val POLL_MS = 1200L
 +        private val running = AtomicBoolean(false)
  
+-        private const val POLL_MS = 1200L
+-
 -        /** How often the state is looked at while hiding is paused and there is nothing to do. */
 -        private const val IDLE_MS = 1500L
 -
@@ -3413,7 +3524,7 @@ index bf0e8495d2526415b44fb0788f2a71e6165807c2..d97259b782942f23b8ce1775b5afa7c4
          fun startIfArmed(context: Context, reason: String) {
              if (!context.isUserUnlockedCompat() || !isArmed()) return
              val app = context.applicationContext
-@@ -136,338 +74,157 @@ class HidingWatchService : Service() {
+@@ -136,338 +77,170 @@ class HidingWatchService : Service() {
              runCatching { context.stopService(Intent(context, HidingWatchService::class.java)) }
          }
  
@@ -3461,6 +3572,10 @@ index bf0e8495d2526415b44fb0788f2a71e6165807c2..d97259b782942f23b8ce1775b5afa7c4
  
      private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 -    private var watching: Job? = null
++    private val wakeups = Channel<HidingExit>(Channel.CONFLATED)
++    private val binderListener = Shizuku.OnBinderReceivedListener {
++        Hiding.waiting?.let { wakeups.trySend(it) }
++    }
 +    private var manualExit: Job? = null
      private var foregroundChannel: HidingChannel? = null
  
@@ -3501,6 +3616,13 @@ index bf0e8495d2526415b44fb0788f2a71e6165807c2..d97259b782942f23b8ce1775b5afa7c4
 -        // there is no dialog to show and nothing for the user to decide: a list was switched on,
 -        // and without these two it cannot see the foreground without the shell.
 +        publishState()
++        Shizuku.addBinderReceivedListenerSticky(binderListener)
++        scope.launch {
++            for (request in wakeups) {
++                Hiding.binderReceived(request)
++                notifyState()
++            }
++        }
          scope.launch { HidingGrants.ensureQuietly() }
 -
 -        // Posted before the first pass, because a foreground service that has not posted its
@@ -3543,6 +3665,8 @@ index bf0e8495d2526415b44fb0788f2a71e6165807c2..d97259b782942f23b8ce1775b5afa7c4
 -        // shell is already gone, restore keeps its saved base and the next watch tries again.
 -        runCatching { RotationOverride.restore() }
 -        runCatching { ForceDark.restore() }
++        Shizuku.removeBinderReceivedListener(binderListener)
++        wakeups.cancel()
          scope.cancel()
 +        // A final notify() may have raced with Android stopping the service. Clean up both
 +        // watch IDs in case the channel was also changing at the time.
@@ -3588,14 +3712,7 @@ index bf0e8495d2526415b44fb0788f2a71e6165807c2..d97259b782942f23b8ce1775b5afa7c4
 -                notify(notification(hidingFor = null, paused = false, unavailable = true))
 -                stopSelf()
 -                return
-+            val foreground = try {
-+                Hiding.reconcile()
-+            } catch (e: CancellationException) {
-+                throw e
-+            } catch (e: Exception) {
-+                Diag.warn(TAG, "the hiding pass failed", e)
-+                null
-             }
+-            }
 -
 -            // Rotation and force dark are rules of their own, and keep to them whether or not
 -            // hiding is paused. Both need the same answer about the app in front, so it is asked
@@ -3607,7 +3724,14 @@ index bf0e8495d2526415b44fb0788f2a71e6165807c2..d97259b782942f23b8ce1775b5afa7c4
 -                    observed = false
 -                    cached
 -                }
--            }
++            val foreground = try {
++                Hiding.reconcile()
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: Exception) {
++                Diag.warn(TAG, "the hiding pass failed", e)
++                null
+             }
 -                .onFailure { Diag.warn(TAG, "the foreground read failed", it) }
 -                .getOrNull()
 -
@@ -3698,8 +3822,9 @@ index bf0e8495d2526415b44fb0788f2a71e6165807c2..d97259b782942f23b8ce1775b5afa7c4
 -            notify(notification(hidingFor, paused = false, forcingDark = ForceDark.isApplied()))
 -            logState(hidingFor)
 -            askForTheServerBack(hidingFor)
+-            delay(POLL_MS)
 +            notifyState()
-             delay(POLL_MS)
++            delay(HIDING_POLL_MS)
          }
      }
  
@@ -3842,7 +3967,7 @@ index bf0e8495d2526415b44fb0788f2a71e6165807c2..d97259b782942f23b8ce1775b5afa7c4
          }
      }
  
-@@ -487,111 +244,17 @@ class HidingWatchService : Service() {
+@@ -487,111 +260,17 @@ class HidingWatchService : Service() {
          )
      }
  
@@ -4576,13 +4701,18 @@ index 1b0bdea3b56874ad0180c27934170df080718a5e..3e15bb3e2efda3aa55e651cd8a871dd2
      <string name="hiding_notification_idle_title">Hiding is on</string>
 diff --git a/manager/src/test/java/moe/shizuku/manager/manage/HidingExitTest.kt b/manager/src/test/java/moe/shizuku/manager/manage/HidingExitTest.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..623f5e25e04236cde128b8aefa2ce8a954513365
+index 0000000000000000000000000000000000000000..8485821525ebc74120e5756ea7b640c39b65b21f
 --- /dev/null
 +++ b/manager/src/test/java/moe/shizuku/manager/manage/HidingExitTest.kt
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,291 @@
 +package moe.shizuku.manager.manage
 +
++import kotlinx.coroutines.CoroutineStart
++import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.launch
 +import kotlinx.coroutines.runBlocking
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
 +import org.junit.Assert.assertEquals
 +import org.junit.Assert.assertFalse
 +import org.junit.Assert.assertNull
@@ -4593,17 +4723,161 @@ index 0000000000000000000000000000000000000000..623f5e25e04236cde128b8aefa2ce8a9
 +    private val first = "example.fixture.first"
 +    private val second = "example.fixture.second"
 +
++    private inner class Batch {
++        val trace = mutableListOf<String>()
++        val members = linkedSetOf(second, first)
++        val stopped = mutableSetOf<String>()
++        var busy = true
++        var restoreFails = false
++        var foreground: String? = null
++        fun request(manual: Boolean = false) = HidingExit(manual, 0L) { trace += it }
++
++        suspend fun pass(request: HidingExit) = request.exitHidingSession(
++            members = members.toSet(),
++            mayExit = { targets -> !request.cancelOnReturn || foreground !in targets },
++            stop = { trace += "stop $it"; stopped += it; true },
++            isStopped = { trace += "check $it"; it in stopped },
++            busy = { busy },
++            restore = { trace += "restore"; check(!restoreFails) { "restore failed" } },
++            onStopFailed = { error("not stopped: ${it.single()}") }
++        )
++    }
++
++    @Test
++    fun binderBeforeShellThenBusyBatchAndIdleRecheck() = runBlocking {
++        val batch = Batch()
++        val request = batch.request()
++        fun decide(at: Long, binder: Boolean, shell: Boolean, busy: Boolean = batch.busy) =
++            request.exitService(binder, shell, busy, waiting = at > 0, canStart = true, now = at)
++
++        assertEquals(ExitService.START, decide(0, false, false, busy = false))
++        assertEquals(ExitService.WAIT, decide(200, false, false))
++        assertEquals(ExitService.WAIT, decide(300, true, false, busy = false))
++        assertEquals(ExitService.WAIT, decide(301, true, false, busy = false))
++        assertEquals(ExitService.READY, decide(400, true, true))
++        assertEquals(ExitResult.WAIT, batch.pass(request))
++        val checks = listOf("check $first", "check $second")
++        val confirmed = listOf("stop $first", "stop $second") + checks + "members_stopped"
++        assertEquals(confirmed, batch.trace)
++        assertEquals(ExitResult.WAIT, batch.pass(request))
++        assertEquals(confirmed + checks, batch.trace)
++        batch.busy = false
++        assertEquals(ExitResult.RESTORED, batch.pass(request))
++        assertEquals(confirmed + checks + checks + "restore", batch.trace)
++    }
++
++    @Test
++    fun repeatedBinderEventsCannotExtendShellGraceOrRestart() {
++        val request = HidingExit(true, 0)
++        fun probe(at: Long) = request.exitService(true, false, false, true, true, at)
++        assertEquals(ExitService.WAIT, probe(100))
++        assertEquals(ExitService.WAIT, probe(100 + HIDING_POLL_MS - 1))
++        assertEquals(ExitService.FAILED, probe(100 + HIDING_POLL_MS))
++    }
++
++    @Test
++    fun existingIdleServiceCompletesInOnePassAndRestoreFailureAllowsFreshRetry() = runBlocking {
++        val batch = Batch().apply { busy = false; restoreFails = true }
++        val request = batch.request(manual = true)
++        assertEquals(ExitService.READY, request.exitService(true, true, false, false, false, 0))
++        assertEquals("restore failed", runCatching { batch.pass(request) }.exceptionOrNull()?.message)
++        val expected = listOf("stop $first", "stop $second", "check $first", "check $second", "members_stopped", "restore")
++        assertEquals(expected, batch.trace)
++        batch.restoreFails = false
++        assertEquals(ExitResult.RESTORED, batch.pass(batch.request(manual = true)))
++        assertEquals(expected + expected, batch.trace)
++    }
++
++    @Test
++    fun manualClickMayStopForegroundOnceButCannotStopItsReopening() = runBlocking {
++        val batch = Batch().apply { foreground = first }
++        val request = batch.request(manual = true)
++        assertEquals(ExitResult.WAIT, batch.pass(request))
++        batch.trace.clear()
++        batch.busy = false
++        assertEquals(ExitResult.CANCELLED, batch.pass(request))
++        assertTrue(batch.trace.isEmpty())
++    }
++
++    @Test
++    fun reopenedEvenInBackgroundOrChangedMembershipInvalidatesConfirmation() = runBlocking {
++        for (manual in listOf(true, false)) {
++            val batch = Batch()
++            val request = batch.request(manual)
++            assertEquals(ExitResult.WAIT, batch.pass(request))
++            batch.trace.clear()
++            batch.stopped.remove(second)
++            batch.busy = false
++            assertEquals("not stopped: $second", runCatching { batch.pass(request) }.exceptionOrNull()?.message)
++            assertEquals(listOf("check $first", "check $second"), batch.trace)
++        }
++        val batch = Batch()
++        val request = batch.request()
++        assertEquals(ExitResult.WAIT, batch.pass(request))
++        batch.trace.clear()
++        batch.members.remove(first)
++        batch.busy = false
++        assertEquals(ExitResult.CANCELLED, batch.pass(request))
++        assertTrue(batch.trace.isEmpty())
++    }
++
++    @Test
++    fun lostServiceAndExplicitStopAfterConfirmationLeaveOnlyRetry() = runBlocking {
++        val batch = Batch()
++        val request = batch.request()
++        assertEquals(ExitResult.WAIT, batch.pass(request))
++        assertEquals(ExitService.FAILED, request.exitService(false, false, true, true, true, 100))
++        assertEquals(ExitService.FAILED, request.exitService(true, false, false, true, true, 200))
++        request.userStopped = true
++        assertEquals(ExitService.FAILED, request.exitService(true, true, false, true, true, 300))
++        assertEquals("members_stopped", batch.trace.last())
++    }
++
++    @Test
++    fun callbacksAndClickQueuedBehindWatchCannotRepeatOrReviveExit() = runBlocking {
++        val batch = Batch()
++        val lock = Mutex()
++        val request = batch.request()
++        lateinit var gate: HidingExitGate
++        gate = HidingExitGate(lock) { manual ->
++            assertTrue(lock.isLocked)
++            val current = checkNotNull(gate.current)
++            if (manual) current.manual = true
++            assertEquals(ExitResult.WAIT, batch.pass(current))
++        }
++        gate.begin(request)
++        gate.binderReceived(request)
++        gate.manual()
++        assertTrue(request.manual)
++        coroutineScope {
++            lock.withLock {
++                // All three are suspended on the actual session gate before this pass finishes.
++                repeat(2) { launch(start = CoroutineStart.UNDISPATCHED) { gate.binderReceived(request) } }
++                launch(start = CoroutineStart.UNDISPATCHED) { gate.manual() }
++                batch.busy = false
++                assertEquals(ExitResult.RESTORED, batch.pass(request))
++                gate.finish()
++                gate.begin(batch.request())
++            }
++        }
++        gate.binderReceived(request)
++        assertEquals(2, batch.trace.count { it.startsWith("stop ") })
++        assertEquals(1, batch.trace.count { it == "restore" })
++    }
++
 +    @Test
 +    fun onlyAUsableServiceAllowsStoppingMembers() {
 +        fun decide(usable: Boolean, busy: Boolean = false, waiting: Boolean = false,
 +                   stopped: Boolean = false, canStart: Boolean = true) =
-+            exitService(usable, stopped, busy, waiting, canStart)
++            HidingExit(true, 0).apply { userStopped = stopped }
++                .exitService(usable, usable, busy, waiting, canStart, 0)
 +
 +        assertEquals(ExitService.READY, decide(true, canStart = false))
 +        assertEquals(ExitService.START, decide(false))
 +        assertEquals(ExitService.WAIT, decide(false, busy = true))
 +        assertEquals(ExitService.WAIT, decide(false, busy = true, waiting = true))
-+        assertEquals(ExitService.WAIT, decide(true, busy = true, waiting = true))
++        assertEquals(ExitService.READY, decide(true, busy = true, waiting = true))
++        assertEquals(ExitService.READY, decide(true, busy = true, canStart = false))
 +        assertEquals(ExitService.READY, decide(true, waiting = true))
 +        // Even a completed start without a usable Binder must leave a retry.
 +        assertEquals(ExitService.FAILED, decide(false, waiting = true))
@@ -4639,7 +4913,7 @@ index 0000000000000000000000000000000000000000..623f5e25e04236cde128b8aefa2ce8a9
 +        val trace = mutableListOf<String>()
 +        var protected = true
 +        val stopped = mutableSetOf<String>()
-+        suspend fun exit() = exitHidingSession(
++        suspend fun exit() = HidingExit(true, 0).exitHidingSession(
 +            members = linkedSetOf(second, first),
 +            mayExit = { true },
 +            stop = { pkg ->
@@ -4651,6 +4925,7 @@ index 0000000000000000000000000000000000000000..623f5e25e04236cde128b8aefa2ce8a9
 +                trace += "check $pkg"
 +                pkg in stopped
 +            },
++            busy = { false },
 +            restore = { trace += "restore" },
 +            onStopFailed = { error("still running: ${it.single()}") }
 +        )
@@ -4660,18 +4935,19 @@ index 0000000000000000000000000000000000000000..623f5e25e04236cde128b8aefa2ce8a9
 +        assertEquals(batch, trace)
 +        trace.clear()
 +        protected = false
-+        assertTrue(exit())
++        assertEquals(ExitResult.RESTORED, exit())
 +        assertEquals(batch + "restore", trace)
 +    }
 +
 +    @Test
 +    fun transportFailureCannotBeMaskedByAnAlreadyStoppedMember() = runBlocking {
 +        val failure = runCatching {
-+            exitHidingSession(
++            HidingExit(true, 0).exitHidingSession(
 +                members = setOf(first),
 +                mayExit = { true },
 +                stop = { false },
 +                isStopped = { true },
++                busy = { false },
 +                restore = { error("restored after transport failure") },
 +                onStopFailed = { error("stop failed: ${it.single()}") }
 +            )
@@ -4682,15 +4958,16 @@ index 0000000000000000000000000000000000000000..623f5e25e04236cde128b8aefa2ce8a9
 +    @Test
 +    fun finalForegroundCheckCancelsBothStopAndRestore() = runBlocking {
 +        val foreground = setOf(second)
-+        val result = exitHidingSession(
++        val result = HidingExit(false, 0).exitHidingSession(
 +            members = setOf(first, second),
 +            mayExit = { members -> foreground.none(members::contains) },
 +            stop = { error("stopped an app after the member returned") },
 +            isStopped = { error("checked stop after a member returned") },
++            busy = { false },
 +            restore = { error("restored after a member returned") },
 +            onStopFailed = { error("stop failed") }
 +        )
-+        assertFalse(result)
++        assertEquals(ExitResult.CANCELLED, result)
 +    }
 +
 +    @Test
@@ -4741,10 +5018,10 @@ index 06536e47e48f9a7568dd6d649bf0f13eec294c54..c7a53886559480ea293314c6dbf55616
          val stops = Hiding.ManagerStops()
 diff --git a/manager/src/test/java/moe/shizuku/manager/manage/HidingRecoveryTest.kt b/manager/src/test/java/moe/shizuku/manager/manage/HidingRecoveryTest.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..6a80fc1554152ff55a2e63c1b52447457b2f8206
+index 0000000000000000000000000000000000000000..c84aaba0b7952e14b49cc245af387ab2286c2008
 --- /dev/null
 +++ b/manager/src/test/java/moe/shizuku/manager/manage/HidingRecoveryTest.kt
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,291 @@
 +package moe.shizuku.manager.manage
 +
 +import android.content.SharedPreferences
@@ -4876,7 +5153,8 @@ index 0000000000000000000000000000000000000000..6a80fc1554152ff55a2e63c1b5244745
 +            assertEquals(setOf(target), Hiding.appsFor(Signal.DEVELOPER_OPTIONS))
 +            assertFalse(Hiding.hasLaunchRules("10:$target"))
 +            assertTrue(HidingWatchService.holding())
-+            Hiding.beginWait(manual = false, now = 10L)
++            val request = HidingExit(manual = false, since = 10L).apply { allowStart = true }
++            Hiding.beginWait(request)
 +            try {
 +                assertFalse(HidingWatchService.holding())
 +                assertTrue(HidingWatchService.isArmed())
@@ -4888,9 +5166,34 @@ index 0000000000000000000000000000000000000000..6a80fc1554152ff55a2e63c1b5244745
 +                Hiding.cancelOnReturn(setOf(target))
 +            }
 +            Hiding.cancelOnReturn(emptySet())
++            Hiding.binderReceived(request)
 +            assertFalse(Hiding.waitingForServer())
 +            assertTrue(HidingWatchService.holding())
 +            assertFalse(Hiding.needsRecoveryBeforeEntry())
++            assertEquals(setOf(target), values[members])
++            assertEquals(mapOf(usb.id to "1"), Hiding.prepareRestore())
++        }
++    }
++
++    @Test
++    fun manualExitKeepsSessionArmedAndReopeningAfterStopCancelsEvenManualWait() = runBlocking {
++        withPreferences(members to setOf(target), originals to setOf("${usb.id}=1")) { values ->
++            val events = mutableListOf<String>()
++            val request = HidingExit(true, 0) { events += it }
++            Hiding.beginWait(request)
++            Hiding.cancelOnReturn(setOf(target))
++            assertTrue(Hiding.waiting === request)
++            assertEquals(ExitResult.WAIT, request.exitHidingSession(
++                setOf(target), { true }, { true }, { true }, { true },
++                { error("restored while busy") }, { error("unexpected stop failure") }
++            ))
++            assertTrue(HidingWatchService.isArmed())
++            assertTrue(Hiding.holdsSettings())
++            assertTrue(Hiding.needsRecoveryBeforeEntry())
++            Hiding.cancelOnReturn(setOf(target))
++            Hiding.binderReceived(request)
++            assertNull(Hiding.waiting)
++            assertEquals(listOf("members_stopped", "cancelled"), events)
 +            assertEquals(setOf(target), values[members])
 +            assertEquals(mapOf(usb.id to "1"), Hiding.prepareRestore())
 +        }

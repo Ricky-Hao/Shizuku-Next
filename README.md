@@ -1,6 +1,6 @@
 # Shizuku-Next 小米 15 补丁集
 
-`patches` 是 `Ricky-Hao/Shizuku-Next` 的补丁维护分支。应用源码由 [manifest.json](manifest.json) 指定的上游提交和有序标准 Git diff 生成。`14.0.43-next.9` 固定到 `rushiranpise/Shizuku-Next:master` 的 `9ef95c86ee74e101bd44e688c7d606f6b64fc643`，其中 `api` 子模块固定为 `1b11e52a0fcb4371b724ba81cdb3e46e0d1921c1`。
+`patches` 是 `Ricky-Hao/Shizuku-Next` 的补丁维护分支。应用源码由 [manifest.json](manifest.json) 指定的上游提交和有序标准 Git diff 生成。`14.0.43-next.10` 固定到 `rushiranpise/Shizuku-Next:master` 的 `9ef95c86ee74e101bd44e688c7d606f6b64fc643`，其中 `api` 子模块固定为 `1b11e52a0fcb4371b724ba81cdb3e46e0d1921c1`。
 
 1. [隐藏会话与延迟退出](patches/hiding-restore-delay/README.md)
 2. [小米 15 arm64-v8a 构建](patches/xiaomi15-arm64/README.md)
@@ -50,7 +50,9 @@ python3 tools/verify-abi.py ../shizuku-next-app/manager/build/outputs/apk/debug/
 
 ## 版本说明
 
-`14.0.43-next.9` 的 `versionCode` 为 2220，release 文件名为 `shizuku-v14.0.43-next.9-release.apk`，仅包含 `arm64-v8a` 原生库。打包追溯使用 artifact 的补丁提交 SHA。下次发布时，在补丁中提高 `versionCode` 并同已发版本核对。
+`14.0.43-next.10` 的 `versionCode` 为 2221（`.9` 为 2220），release 文件名为 `shizuku-v14.0.43-next.10-release.apk`，仅包含 `arm64-v8a` 原生库。打包追溯使用 artifact 的补丁提交 SHA。下次发布时，在补丁中提高 `versionCode` 并同已发版本核对。
+
+**`.10` 提前停止隐藏会话成员。** 从通知或设置页结束、自动倒计时到期时，Binder 和 Shell 可用就批量停止当前用户已加入的应用。普通启动仍在收尾时，保留会话，等启动不再忙碌并复核停止状态后恢复设置。等待中的退出在 Binder 到达时立即复查，保留 1.2 秒监控兜底。此次优化针对退出到成员停止的等待，启动和完整恢复耗时仍需实测。见[退出时序与复测](patches/hiding-restore-delay/README.md#退出时序与复测)。
 
 **`.9` 调整了隐藏会话和退出流程。** 首次进入会话时保存三个调试开关的原值，Android 17 受限键由已授权的 Shizuku 按键读取。会话内依据本地写入结果与记录判断状态，停止成员后恢复并按键校验。读取限制、断线处理和设备待验项见[隐藏会话补丁说明](patches/hiding-restore-delay/README.md#三个调试开关)。
 
@@ -58,7 +60,7 @@ python3 tools/verify-abi.py ../shizuku-next-app/manager/build/outputs/apk/debug/
 
 原值、已加入的成员和失败记录保留供重试。意外中断后不重演启动或退出步骤，旧记录支持手动恢复。从 `.8` 升级前，建议先结束当前会话并确认设置已经恢复。
 
-本次维护将启动前检查限定在隐藏名单的打开按钮和“重新启动应用”跳板。Activity 工具、收藏、自定义 Intent 与安装器“打开”沿用固定上游行为。Android 8.0 及以上根据隐藏、旋转和强制深色的实际状态选择[通知类别](patches/hiding-restore-delay/README.md#系统通知类别)，只有共享监控空闲时使用空闲类别。
+`.9` 将启动前检查限定在隐藏名单的打开按钮和“重新启动应用”跳板。Activity 工具、收藏、自定义 Intent 与安装器“打开”沿用固定上游行为。Android 8.0 及以上根据隐藏、旋转和强制深色的实际状态选择[通知类别](patches/hiding-restore-delay/README.md#系统通知类别)，只有共享监控空闲时使用空闲类别。
 
 `.8` 基于 `503e71f4c686b09243e68eb55ab0ed48f46951ad`，`versionCode` 为 2219（`.7` 为 2218，`.6` 为 2217，`.5` 为 2216，`.4` 为 2215，`.3` 为 2214）。该版修复 Android 17 上读取调试开关原值时，因无关设置包含多行值、额外字段或不同间距而报 `invalid_global_row` 的问题。当时目标开关仍须通过严格校验。合成样例已验证，实机的具体触发行尚未确认。
 
